@@ -1,0 +1,45 @@
+[package]
+name = "zakoland-launcher"
+version = "0.9.3"
+edition = "2024"
+description = "Zakoland Minecraft Roleplay Launcher (GPUI Edition)"
+
+[lib]
+name = "zakoland_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ZakolandLauncher"
+path = "src/main.rs"
+
+[[bin]]
+name = "ZakolandUpdater"
+path = "src/bin/updater.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+flate2 = "1.0"
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+image = "0.25"
+imagesize = "0.13"
+lzma-rs = "0.3"
+md-5 = "0.10"
+# gpui 0.2.2 pulls xattr 0.2.3, which needs libc::ENOATTR on Linux (removed in libc 0.2.190).
+libc = ">=0.2.150, <0.2.190"
+rand = "0.8"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1_smol = "1.0"
+sha2 = "0.10.9"
+tar = "0.4"
+tempfile = "3.10"
+ureq = { version = "2.10", features = ["json"] }
+url = "2.5"
+uuid = { version = "1.10", features = ["v4"] }
+
+# grid 0.18 (gpui → taffy =0.9.0) z poprawką przepełnienia w expand_rows/expand_cols z grid 1.0.1 (RUSTSEC / GHSA
+# „Integer Overflow in Grid::expand_rows”). Usunąć, gdy gpui przejdzie na taffy z grid >= 1.0.1.
+[patch.crates-io]
+grid = { path = "vendor/grid" }

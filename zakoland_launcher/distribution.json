@@ -1,0 +1,8 @@
+{
+  "manifest_url": "https://zakoland.pl/launcher-api/api/v1/manifest",
+  "client_id": "00000000402b5328",
+  "redirect_uri": "https://login.live.com/oauth20_desktop.srf",
+  "discord_application_id": "1559254697355772046",
+  "launcher_api_url": "https://zakoland.pl/launcher-api/api/v1/launcher",
+  "server_status_url": "https://zakoland.pl/api/server"
+}
