@@ -45,3 +45,5 @@ Filename: "{app}\app\ZakolandLauncher.exe"; Description: "Uruchom Zakoland Launc
 [UninstallDelete]
 ; Include files introduced by later automatic updates, while keeping game data outside {app}.
 Type: filesandordirs; Name: "{app}\app"
+; Update stages the self-updater leaves next to app\ (it cannot delete its own while running).
+Type: filesandordirs; Name: "{app}\.zakoland-update-*"

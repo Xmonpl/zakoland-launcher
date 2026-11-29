@@ -5,7 +5,7 @@ use crate::diagnostics::{
 };
 use crate::discord_presence::spawn_discord_presence;
 use crate::distribution::{Distribution, load_distribution};
-use crate::microsoft::{AccountManager, DeviceCode, MinecraftProfile, begin_device_login, complete_device_login, wait_for_authorization};
+use crate::microsoft::{AccountManager, DeviceCode, MinecraftProfile, begin_device_login, complete_device_login, is_service_unreachable, is_session_expired, wait_for_authorization};
 use crate::minecraft::{RunningGame, install_game, launch_game, upload_skin, validate_skin_bytes};
 use crate::repair::repair_game;
 use crate::screenshots::{ScreenshotEntry, screenshot_files};
@@ -66,6 +66,14 @@ pub enum UiEvent {
     CrashReportsUploaded(Vec<String>),
     CrashReportsFailed,
     SessionRestored(Option<MinecraftProfile>),
+    /// Restoring failed for a reason other than an expired session; the stored session is kept.
+    SessionRestoreDeferred,
+    /// A worker refreshed the session (new access token); the UI copy should use it.
+    ProfileRefreshed(MinecraftProfile),
+    /// A worker found the stored session expired and cleared it.
+    SessionExpired,
+    /// The deferred session failed for a reason other than the network: the next "Graj" logs in again.
+    SessionRejected,
     DeviceCodeReady(DeviceCode),
     LoginSuccess(MinecraftProfile),
     LoginCancelled,
@@ -81,6 +89,7 @@ pub enum UiEvent {
     ModNotificationsReceived(Vec<crate::custom_mods::CustomModNotification>, Vec<crate::custom_mods::CustomModSubmission>),
     CustomModSubmissionResult(Result<String, String>),
     JobFailed(String),
+    Notice(String),
 }
 
 pub fn open_url(url: &str) {
@@ -142,6 +151,8 @@ pub struct ZakolandApp {
     pub busy: bool,
     pub progress_val: f32,
     pub launch_pending: bool,
+    /// A Microsoft session is stored but could not be refreshed at startup (no network); "Graj" retries it.
+    pub session_deferred: bool,
     pub account_menu_open: bool,
     // Device login modal
     pub login_modal_open: bool,
@@ -215,6 +226,7 @@ pub enum OfflineField {
 impl ZakolandApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let base = data_dir();
+        crate::fastio::load(&base.join("hash-cache.json"));
         let settings = load_settings(&base);
         let game_root = crate::core::game_root(&base, &settings);
         // RAM is detected once (PowerShell on Windows); warm the cache off the UI thread.
@@ -340,6 +352,7 @@ impl ZakolandApp {
             busy: false,
             progress_val: 0.0,
             launch_pending: false,
+            session_deferred: false,
             account_menu_open: false,
             login_modal_open: false,
             login_code: None,
@@ -406,6 +419,11 @@ impl ZakolandApp {
                 match mgr.restore(&cid) {
                     Ok(prof) => {
                         let _ = tx.send(UiEvent::SessionRestored(prof));
+                    }
+                    // Only an unreachable service keeps the session for later; any other failure
+                    // (expired token, no Java profile, Xbox account problem) asks for a new login.
+                    Err(e) if is_service_unreachable(&e) => {
+                        let _ = tx.send(UiEvent::SessionRestoreDeferred);
                     }
                     Err(_) => {
                         let _ = tx.send(UiEvent::SessionRestored(None));
@@ -585,6 +603,9 @@ impl ZakolandApp {
                     UiEvent::Status(msg) => {
                         self.status_text = msg;
                     }
+                    UiEvent::Notice(msg) => {
+                        self.notice_text = Some(msg);
+                    }
                     UiEvent::Progress(cur, total) => {
                         if total == 0 {
                             self.progress_val = 0.25;
@@ -620,12 +641,36 @@ impl ZakolandApp {
                         self.progress_val = 0.0;
                         if let Some(p) = prof {
                             self.status_text = format!("Cześć, {}!", p.name);
-                            self.account.set_profile(&self.services.client_id, p);
+                            // Already stored by the restoring thread; only take it over here.
+                            self.account.adopt_profile(p);
                             self.request_account_skin();
                             check_notifications = true;
                         } else {
                             self.status_text = "Zaloguj się, żeby zagrać.".to_string();
                         }
+                    }
+                    UiEvent::SessionRestoreDeferred => {
+                        self.busy = false;
+                        self.progress_val = 0.0;
+                        self.session_deferred = true;
+                        self.status_text =
+                            "Brak połączenia z Microsoft. Sesję odświeżymy przy uruchomieniu gry.".to_string();
+                    }
+                    UiEvent::ProfileRefreshed(p) => {
+                        let first = self.account.profile.is_none();
+                        self.session_deferred = false;
+                        self.account.adopt_profile(p);
+                        if first {
+                            self.request_account_skin();
+                            check_notifications = true;
+                        }
+                    }
+                    UiEvent::SessionExpired => {
+                        self.session_deferred = false;
+                        self.account.forget();
+                    }
+                    UiEvent::SessionRejected => {
+                        self.session_deferred = false;
                     }
                     UiEvent::DeviceCodeReady(dc) => {
                         let url = dc.browser_url();
@@ -639,6 +684,7 @@ impl ZakolandApp {
                         self.progress_val = 0.0;
                         self.login_modal_open = false;
                         self.status_text = format!("Cześć, {}!", prof.name);
+                        self.session_deferred = false;
                         self.account.set_profile(&self.services.client_id, prof);
                         self.request_account_skin();
                         check_notifications = true;
@@ -724,7 +770,7 @@ impl ZakolandApp {
                         if !notifs.is_empty() {
                             let unack_ids: Vec<String> = notifs.iter().map(|n| n.id.clone()).collect();
                             let api_base = crate::custom_mods::extract_api_base(&self.services.manifest_url);
-                            let player_uuid = self.account.profile.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+                            let token = self.account.profile.as_ref().map(|p| p.access_token.clone()).unwrap_or_default();
 
                             let mut summary = Vec::new();
                             for n in &notifs {
@@ -739,9 +785,9 @@ impl ZakolandApp {
                             self.pending_mod_notifications = notifs;
                             self.mod_notification_modal_open = true;
 
-                            if !player_uuid.is_empty() {
+                            if crate::custom_mods::can_use_player_api(&token) {
                                 std::thread::spawn(move || {
-                                    let _ = crate::custom_mods::ack_notifications(&api_base, &player_uuid, &unack_ids);
+                                    let _ = crate::custom_mods::ack_notifications(&api_base, &token, &unack_ids);
                                 });
                             }
                         }
@@ -882,6 +928,7 @@ impl ZakolandApp {
         }
         let profile = crate::microsoft::offline_profile(&name, &self.offline_password, self.offline_register);
         self.account.set_profile(&self.services.client_id, profile);
+        self.session_deferred = false;
         self.offline_password.clear();
         self.offline_error = None;
         self.offline_focus = None;
@@ -964,7 +1011,7 @@ impl ZakolandApp {
         if self.busy || self.is_game_running() {
             return;
         }
-        if self.account.profile.is_none() {
+        if self.account.profile.is_none() && !self.session_deferred {
             self.launch_pending = true;
             self.start_login();
             return;
@@ -978,23 +1025,36 @@ impl ZakolandApp {
         let memory_gb = self.settings.memory_gb;
         let enabled_custom_mods = self.settings.enabled_custom_mods.clone();
         let current_custom_mods = self.custom_mods.clone();
+        let base = self.base.clone();
         let tx = self.tx.clone();
         let mut acct = self.account.clone();
 
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<(Manifest, usize, RunningGame)> {
                 let _ = tx.send(UiEvent::Status("Odświeżanie sesji Microsoft…".to_string()));
-                let profile = acct.refresh(&cid)?;
+                let profile = match acct.refresh(&cid) {
+                    Ok(p) => {
+                        let _ = tx.send(UiEvent::ProfileRefreshed(p.clone()));
+                        p
+                    }
+                    Err(e) => {
+                        if is_session_expired(&e) {
+                            let _ = tx.send(UiEvent::SessionExpired);
+                        } else if !is_service_unreachable(&e) {
+                            let _ = tx.send(UiEvent::SessionRejected);
+                        }
+                        return Err(e);
+                    }
+                };
                 let _ = tx.send(UiEvent::Status("Pobieranie manifestu paczki…".to_string()));
                 let manifest = fetch_manifest(&manifest_url)?;
                 let total_files = manifest.files.len() as u32;
                 let count = sync_pack(
                     &manifest,
                     &game_root,
-                    |_path, idx, total| {
-                        let _ = tx.send(UiEvent::Status(format!(
-                            "Sprawdzanie plików paczki · {idx} z {total}"
-                        )));
+                    |path, idx, total| {
+                        let label = if path.is_empty() { "Pobieranie plików paczki" } else { "Sprawdzanie plików paczki" };
+                        let _ = tx.send(UiEvent::Status(format!("{label} · {idx} z {total}")));
                         let _ = tx.send(UiEvent::Progress(idx as u32, total as u32));
                     },
                     false,
@@ -1003,46 +1063,41 @@ impl ZakolandApp {
                 // Weryfikacja i synchronizacja dozwolonych custom modów oraz usuwanie niedozwolonych
                 let _ = tx.send(UiEvent::Status("Sprawdzam mody…".to_string()));
                 let api_base = crate::custom_mods::extract_api_base(&manifest_url);
-                let approved_mods = if !current_custom_mods.is_empty() {
-                    current_custom_mods
-                } else {
-                    crate::custom_mods::fetch_custom_mods(&api_base).unwrap_or_default()
-                };
-                let removed = crate::custom_mods::sync_and_enforce_mods(
+                let approved_mods = crate::custom_mods::fetch_custom_mods_cached(&api_base, &base)
+                    .unwrap_or(current_custom_mods);
+                let mods = crate::custom_mods::sync_and_enforce_mods(
                     &game_root,
                     &manifest.files,
                     &approved_mods,
                     &enabled_custom_mods,
-                ).unwrap_or_default();
-                if !removed.is_empty() {
+                )?;
+                if !mods.removed.is_empty() {
                     let _ = tx.send(UiEvent::Status(format!(
                         "Usunięto {} modów spoza listy dozwolonych",
-                        removed.len()
+                        mods.removed.len()
+                    )));
+                }
+                if !mods.failed.is_empty() {
+                    let _ = tx.send(UiEvent::Notice(format!(
+                        "Nie udało się pobrać modów: {}. Gra uruchomi się bez nich.",
+                        mods.failed.join(", ")
                     )));
                 }
                 let _ = tx.send(UiEvent::Status(
                     "Przygotowywanie Minecrafta. Pierwsze uruchomienie może potrwać dłużej…".to_string(),
                 ));
                 let _ = tx.send(UiEvent::Progress(total_files.max(1), total_files.max(1)));
-                let version_id = install_game(&manifest, &game_root, |msg| {
+                let (version_id, java) = install_game(&manifest, &game_root, |msg| {
                     // „Pobieranie zasobów gry · 1301/5059” — pasek idzie za tym licznikiem, a nie stoi na 100% po paczce.
                     if let Some((cur, total)) = status_fraction(msg) {
                         let _ = tx.send(UiEvent::Progress(cur, total));
                     }
                     let _ = tx.send(UiEvent::Status(msg.to_string()));
                 })?;
-                let running = launch_game(
-                    &manifest,
-                    &game_root,
-                    &version_id,
-                    &profile,
-                    memory_gb,
-                    |msg| {
-                        let _ = tx.send(UiEvent::Status(msg.to_string()));
-                    },
-                )?;
+                let running = launch_game(&manifest, &game_root, &version_id, &java, &profile, memory_gb)?;
                 Ok((manifest, count, running))
             })();
+            crate::fastio::flush();
             match res {
                 Ok((m, c, r)) => {
                     let _ = tx.send(UiEvent::GameStarted(m, c, Arc::new(Mutex::new(r))));
@@ -1076,6 +1131,7 @@ impl ZakolandApp {
                 })?;
                 Ok((manifest, count))
             })();
+            crate::fastio::flush();
             match res {
                 Ok((m, c)) => {
                     let _ = tx.send(UiEvent::PackUpdated(m, c, true));
@@ -1328,8 +1384,9 @@ impl ZakolandApp {
     pub fn refresh_custom_mods(&mut self) {
         let tx = self.tx.clone();
         let api_base = crate::custom_mods::extract_api_base(&self.services.manifest_url);
+        let base = self.base.clone();
         std::thread::spawn(move || {
-            if let Ok(mods) = crate::custom_mods::fetch_custom_mods(&api_base) {
+            if let Ok(mods) = crate::custom_mods::fetch_custom_mods_cached(&api_base, &base) {
                 let _ = tx.send(UiEvent::CustomModsLoaded(mods));
             }
         });
@@ -1338,10 +1395,10 @@ impl ZakolandApp {
     pub fn check_mod_notifications(&mut self) {
         let tx = self.tx.clone();
         let api_base = crate::custom_mods::extract_api_base(&self.services.manifest_url);
-        let player_uuid = self.account.profile.as_ref().map(|p| p.id.clone()).unwrap_or_default();
-        if !player_uuid.is_empty() {
+        let token = self.account.profile.as_ref().map(|p| p.access_token.clone()).unwrap_or_default();
+        if crate::custom_mods::can_use_player_api(&token) {
             std::thread::spawn(move || {
-                if let Ok((notifs, subs)) = crate::custom_mods::fetch_notifications(&api_base, &player_uuid) {
+                if let Ok((notifs, subs)) = crate::custom_mods::fetch_notifications(&api_base, &token) {
                     let _ = tx.send(UiEvent::ModNotificationsReceived(notifs, subs));
                 }
             });
@@ -1360,21 +1417,35 @@ impl ZakolandApp {
     pub fn submit_custom_mod(&mut self, title: String, url_or_path: String, desc: String) {
         let tx = self.tx.clone();
         let api_base = crate::custom_mods::extract_api_base(&self.services.manifest_url);
-        let player_uuid = self.account.profile.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| "anonymous".to_string());
-        let player_name = self.account.profile.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Gracz".to_string());
+        let Some(profile) = self.account.profile.as_ref() else {
+            self.notice_text = Some("Zaloguj się, aby zgłosić mod.".to_string());
+            return;
+        };
+        if profile.offline.is_some() {
+            self.notice_text =
+                Some("Zgłaszanie modów wymaga konta Microsoft (premium) — tylko ono potwierdza, kto wysyła mod.".to_string());
+            return;
+        }
+        let cid = self.services.client_id.clone();
+        let mut acct = self.account.clone();
 
         self.notice_text = Some("Wysyłam mod do administracji…".to_string());
         std::thread::spawn(move || {
             let path = PathBuf::from(&url_or_path);
-            let res = if path.is_file() {
-                crate::custom_mods::submit_custom_mod_file(&api_base, &player_uuid, &player_name, &title, &desc, &path)
-            } else {
-                crate::custom_mods::submit_custom_mod_link(&api_base, &player_uuid, &player_name, &title, &url_or_path, &desc)
-            };
+            let res = acct.refresh(&cid).and_then(|p| {
+                let _ = tx.send(UiEvent::ProfileRefreshed(p.clone()));
+                let token = p.access_token;
+                if path.is_file() {
+                    crate::custom_mods::submit_custom_mod_file(&api_base, &token, &title, &desc, &path)
+                } else {
+                    crate::custom_mods::submit_custom_mod_link(&api_base, &token, &title, &url_or_path, &desc)
+                }
+                .map(|_| token)
+            });
             match res {
-                Ok(_) => {
+                Ok(token) => {
                     let _ = tx.send(UiEvent::CustomModSubmissionResult(Ok("Mod wysłany do sprawdzenia.".to_string())));
-                    if let Ok((notifs, subs)) = crate::custom_mods::fetch_notifications(&api_base, &player_uuid) {
+                    if let Ok((notifs, subs)) = crate::custom_mods::fetch_notifications(&api_base, &token) {
                         let _ = tx.send(UiEvent::ModNotificationsReceived(notifs, subs));
                     }
                 }

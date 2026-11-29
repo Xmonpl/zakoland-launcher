@@ -124,6 +124,45 @@ impl DeviceCode {
     }
 }
 
+/// The stored Microsoft session is no longer valid (revoked, expired, password changed). Only this
+/// error logs the player out; network problems keep the stored session for the next attempt.
+#[derive(Debug)]
+pub struct SessionExpired;
+
+impl std::fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Logowanie: Sesja Microsoft wygasła. Zaloguj się ponownie.")
+    }
+}
+
+impl std::error::Error for SessionExpired {}
+
+pub fn is_session_expired(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SessionExpired>().is_some()
+}
+
+/// Microsoft/Xbox/Minecraft could not be reached (no network, timeout, 5xx, 429, a non-JSON answer
+/// from a captive portal). Unlike every other login error it says nothing about the stored session,
+/// so the launcher keeps it and tries again later instead of asking the player to log in.
+#[derive(Debug)]
+pub struct ServiceUnreachable(String);
+
+impl std::fmt::Display for ServiceUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Logowanie: {}", self.0)
+    }
+}
+
+impl std::error::Error for ServiceUnreachable {}
+
+pub fn is_service_unreachable(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ServiceUnreachable>().is_some()
+}
+
+fn unreachable_err(stage: &str) -> anyhow::Error {
+    ServiceUnreachable(format!("{stage}: nie udało się połączyć z usługą. Spróbuj ponownie.")).into()
+}
+
 pub fn auth_err(msg: impl Into<String>) -> anyhow::Error {
     anyhow!("Logowanie: {}", msg.into())
 }
@@ -205,13 +244,14 @@ fn handle_xbl_response(
     data: &serde_json::Value,
     is_get: bool,
 ) -> Result<()> {
+    if status >= 500 || status == 429 {
+        return Err(unreachable_err(stage));
+    }
     let Some(obj) = data.as_object() else {
-        return Err(auth_err(format!(
-            "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-        )));
+        return Err(unreachable_err(stage));
     };
     if obj.get("error").and_then(|v| v.as_str()) == Some("invalid_grant") {
-        return Err(auth_err("Sesja Microsoft wygasła. Zaloguj się ponownie."));
+        return Err(SessionExpired.into());
     }
     let xerr = obj.get("XErr").and_then(|v| v.as_i64());
     if xerr == Some(2148916233) {
@@ -251,26 +291,16 @@ fn post_form_json(stage: &str, url: &str, pairs: &[(&str, &str)]) -> Result<serd
     match resp {
         Ok(r) => {
             let status = r.status();
-            let data: serde_json::Value = r.into_json().map_err(|_| {
-                auth_err(format!(
-                    "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-                ))
-            })?;
+            let data: serde_json::Value = r.into_json().map_err(|_| unreachable_err(stage))?;
             handle_xbl_response(stage, status, &data, false)?;
             Ok(data)
         }
         Err(ureq::Error::Status(status, r)) => {
-            let data: serde_json::Value = r.into_json().map_err(|_| {
-                auth_err(format!(
-                    "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-                ))
-            })?;
+            let data: serde_json::Value = r.into_json().map_err(|_| unreachable_err(stage))?;
             handle_xbl_response(stage, status, &data, false)?;
             Ok(data)
         }
-        Err(_) => Err(auth_err(format!(
-            "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-        ))),
+        Err(_) => Err(unreachable_err(stage)),
     }
 }
 
@@ -291,26 +321,16 @@ fn post_json(
     match req.send_string(&serde_json::to_string(payload)?) {
         Ok(r) => {
             let status = r.status();
-            let data: serde_json::Value = r.into_json().map_err(|_| {
-                auth_err(format!(
-                    "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-                ))
-            })?;
+            let data: serde_json::Value = r.into_json().map_err(|_| unreachable_err(stage))?;
             handle_xbl_response(stage, status, &data, false)?;
             Ok(data)
         }
         Err(ureq::Error::Status(status, r)) => {
-            let data: serde_json::Value = r.into_json().map_err(|_| {
-                auth_err(format!(
-                    "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-                ))
-            })?;
+            let data: serde_json::Value = r.into_json().map_err(|_| unreachable_err(stage))?;
             handle_xbl_response(stage, status, &data, false)?;
             Ok(data)
         }
-        Err(_) => Err(auth_err(format!(
-            "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-        ))),
+        Err(_) => Err(unreachable_err(stage)),
     }
 }
 
@@ -325,26 +345,16 @@ fn get_json(stage: &str, url: &str, bearer: &str) -> Result<serde_json::Value> {
     match req.call() {
         Ok(r) => {
             let status = r.status();
-            let data: serde_json::Value = r.into_json().map_err(|_| {
-                auth_err(format!(
-                    "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-                ))
-            })?;
+            let data: serde_json::Value = r.into_json().map_err(|_| unreachable_err(stage))?;
             handle_xbl_response(stage, status, &data, true)?;
             Ok(data)
         }
         Err(ureq::Error::Status(status, r)) => {
-            let data: serde_json::Value = r.into_json().map_err(|_| {
-                auth_err(format!(
-                    "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-                ))
-            })?;
+            let data: serde_json::Value = r.into_json().map_err(|_| unreachable_err(stage))?;
             handle_xbl_response(stage, status, &data, true)?;
             Ok(data)
         }
-        Err(_) => Err(auth_err(format!(
-            "{stage}: nie udało się połączyć z usługą. Spróbuj ponownie."
-        ))),
+        Err(_) => Err(unreachable_err(stage)),
     }
 }
 
@@ -728,87 +738,27 @@ pub fn keyring_delete(client_id: &str) {
     secret_delete(KEYRING_SERVICE, client_id, ".session_token");
 }
 
-/// Sekret z Pęku kluczy macOS (usługa/konto) albo z prywatnego pliku w katalogu danych launchera.
 fn secret_get(service: &str, account: &str, fallback_name: &str) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = crate::process::command("/usr/bin/security")
-            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-            .output()
-        {
-            if output.status.success() {
-                let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !token.is_empty() {
-                    return Some(token);
-                }
-            }
-        }
-    }
-    let _ = (service, account);
-    let fallback = crate::core::data_dir().join(fallback_name);
-    std::fs::read_to_string(fallback)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    crate::secrets::get(service, account, fallback_name)
 }
 
 fn secret_set(service: &str, account: &str, fallback_name: &str, secret: &str) {
-    let base = crate::core::data_dir();
-    let fallback = base.join(fallback_name);
-    #[cfg(target_os = "macos")]
-    {
-        let stored = crate::process::command("/usr/bin/security")
-            .args(["add-generic-password", "-U", "-s", service, "-a", account, "-w", secret])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if stored {
-            // The Keychain holds the secret; a plaintext copy next to it would defeat it.
-            let _ = std::fs::remove_file(&fallback);
-            return;
-        }
-    }
-    let _ = (service, account);
-    let _ = std::fs::create_dir_all(&base);
-    let _ = write_private(&fallback, secret.as_bytes());
+    crate::secrets::set(service, account, fallback_name, secret)
 }
 
 fn secret_delete(service: &str, account: &str, fallback_name: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = crate::process::command("/usr/bin/security")
-            .args(["delete-generic-password", "-s", service, "-a", account])
-            .output();
-    }
-    let _ = (service, account);
-    let fallback = crate::core::data_dir().join(fallback_name);
-    let _ = std::fs::remove_file(fallback);
+    crate::secrets::delete(service, account, fallback_name)
 }
 
-/// Write a secret so it is never readable by other users, not even briefly:
-/// the file is created with owner-only permissions and then moved into place.
-fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let temp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&temp);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temp, path)
-}
+/// Minecraft access tokens live 24 h; within this window a fresh one is reused instead of running the
+/// whole Microsoft → Xbox → Minecraft chain (5 requests) again on every "Graj".
+const PROFILE_FRESH_FOR: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, Default)]
 pub struct AccountManager {
     pub profile: Option<MinecraftProfile>,
     refresh_token: Option<String>,
+    refreshed_at: Option<Instant>,
 }
 
 impl AccountManager {
@@ -827,8 +777,8 @@ impl AccountManager {
         let Some(token) = keyring_get(client_id) else {
             return Ok(None);
         };
-        let profile = complete_refresh(client_id, &token)?;
-        self.set_profile(client_id, profile.clone());
+        self.refresh_token = Some(token.clone());
+        let profile = self.run_refresh(client_id, &token)?;
         Ok(Some(profile))
     }
 
@@ -836,14 +786,53 @@ impl AccountManager {
         if let Some(p) = self.profile.as_ref().filter(|p| p.offline.is_some()) {
             return Ok(p.clone());
         }
+        if let (Some(p), Some(at)) = (&self.profile, self.refreshed_at) {
+            if at.elapsed() < PROFILE_FRESH_FOR {
+                return Ok(p.clone());
+            }
+        }
         // Refreshes run on clones of this manager in worker threads, so a rotated
         // token only reaches the store. Prefer it over the possibly stale copy here.
         let token = keyring_get(client_id)
             .or_else(|| self.refresh_token.clone())
             .ok_or_else(|| anyhow!("Zaloguj się przez konto Microsoft."))?;
-        let profile = complete_refresh(client_id, &token)?;
-        self.set_profile(client_id, profile.clone());
-        Ok(profile)
+        self.run_refresh(client_id, &token)
+    }
+
+    fn run_refresh(&mut self, client_id: &str, token: &str) -> Result<MinecraftProfile> {
+        match complete_refresh(client_id, token) {
+            Ok(profile) => {
+                self.set_profile(client_id, profile.clone());
+                Ok(profile)
+            }
+            Err(e) => {
+                if is_session_expired(&e) {
+                    keyring_delete(client_id);
+                    self.refresh_token = None;
+                    self.profile = None;
+                    self.refreshed_at = None;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Takes over a profile another manager (a worker thread) has already refreshed and stored.
+    pub fn adopt_profile(&mut self, profile: MinecraftProfile) {
+        if profile.offline.is_none() {
+            if !profile.refresh_token.is_empty() {
+                self.refresh_token = Some(profile.refresh_token.clone());
+            }
+            self.refreshed_at = Some(Instant::now());
+        }
+        self.profile = Some(profile);
+    }
+
+    /// Forgets the session in memory after a worker found it expired (the store is already cleared).
+    pub fn forget(&mut self) {
+        self.profile = None;
+        self.refresh_token = None;
+        self.refreshed_at = None;
     }
 
     pub fn set_profile(&mut self, client_id: &str, profile: MinecraftProfile) {
@@ -852,6 +841,7 @@ impl AccountManager {
             offline_save(&profile);
             keyring_delete(client_id);
             self.refresh_token = None;
+            self.refreshed_at = None;
             self.profile = Some(profile);
             return;
         }
@@ -860,13 +850,42 @@ impl AccountManager {
             keyring_set(client_id, &profile.refresh_token);
             self.refresh_token = Some(profile.refresh_token.clone());
         }
+        self.refreshed_at = Some(Instant::now());
         self.profile = Some(profile);
     }
 
     pub fn logout(&mut self, client_id: &str) {
         self.profile = None;
         self.refresh_token = None;
+        self.refreshed_at = None;
         keyring_delete(client_id);
         offline_delete();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_outages_count_as_unreachable() {
+        let empty = serde_json::json!({});
+        for status in [500, 503, 429] {
+            assert!(is_service_unreachable(&handle_xbl_response("Xbox", status, &empty, false).unwrap_err()));
+        }
+        let html = serde_json::Value::Null;
+        assert!(is_service_unreachable(&handle_xbl_response("Xbox", 200, &html, false).unwrap_err()));
+
+        let grant = serde_json::json!({"error": "invalid_grant"});
+        assert!(is_session_expired(&handle_xbl_response("Microsoft", 400, &grant, false).unwrap_err()));
+        let permanent = [
+            (404, serde_json::json!({}), true),
+            (401, serde_json::json!({"XErr": 2148916233i64}), false),
+            (400, serde_json::json!({"error": "interaction_required"}), false),
+        ];
+        for (status, body, is_get) in permanent {
+            let err = handle_xbl_response("Xbox", status, &body, is_get).unwrap_err();
+            assert!(!is_service_unreachable(&err) && !is_session_expired(&err), "{status} {body}");
+        }
     }
 }

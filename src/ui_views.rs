@@ -521,6 +521,7 @@ impl ZakolandApp {
             .child(row("btn-logout", Icon::LogOut, "Wyloguj", ROSE).on_click(cx.listener(|app, _, _, cx| {
                 let cid = app.services.client_id.clone();
                 app.account.logout(&cid);
+                app.session_deferred = false;
                 app.account_face = None;
                 app.account_front = None;
                 app.account_menu_open = false;
@@ -3130,6 +3131,11 @@ impl Render for ZakolandApp {
                     if let Some(upd) = &app.pending_update {
                         if start_install(upd).is_ok() {
                             cx.quit();
+                        } else {
+                            app.notice_text = Some(
+                                "Nie udało się uruchomić instalatora aktualizacji. Pobierz instalator ze strony Zakolandu.".to_string(),
+                            );
+                            cx.notify();
                         }
                     }
                 })));

@@ -1,12 +1,11 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
-use crate::core::PackFile;
+use crate::core::{PackFile, download_checked};
+use crate::fastio::{self, Algo};
 use crate::net::{api_agent, download_agent};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,51 +83,70 @@ pub fn fetch_custom_mods(api_base: &str) -> Result<Vec<CustomMod>> {
     Ok(cat.mods)
 }
 
-pub fn fetch_notifications(api_base: &str, player_uuid: &str) -> Result<(Vec<CustomModNotification>, Vec<CustomModSubmission>)> {
-    let url = format!("{api_base}/api/v1/custom-mods/notifications?player_uuid={player_uuid}");
+fn bearer(access_token: &str) -> String {
+    format!("Bearer {access_token}")
+}
+
+/// Whether this profile can use the player endpoints: the API checks a real Minecraft token,
+/// which non-premium accounts do not have.
+pub fn can_use_player_api(access_token: &str) -> bool {
+    !access_token.is_empty() && access_token != "0"
+}
+
+pub fn fetch_notifications(api_base: &str, access_token: &str) -> Result<(Vec<CustomModNotification>, Vec<CustomModSubmission>)> {
+    let url = format!("{api_base}/api/v1/custom-mods/notifications");
     let resp = api_agent(10)
         .get(&url)
+        .set("Authorization", &bearer(access_token))
         .call()
         .context("Nie udało się pobrać powiadomień modów")?;
     let notifs: NotificationResponse = resp.into_json()?;
     Ok((notifs.notifications, notifs.submissions))
 }
 
-pub fn ack_notifications(api_base: &str, player_uuid: &str, ids: &[String]) -> Result<()> {
+pub fn ack_notifications(api_base: &str, access_token: &str, ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
     let url = format!("{api_base}/api/v1/custom-mods/notifications/ack");
-    let body = serde_json::json!({
-        "player_uuid": player_uuid,
-        "ids": ids
-    });
-    let _ = api_agent(8)
+    api_agent(8)
         .post(&url)
-        .send_json(body);
+        .set("Authorization", &bearer(access_token))
+        .send_json(serde_json::json!({ "ids": ids }))
+        .context("Nie udało się potwierdzić powiadomień")?;
     Ok(())
+}
+
+/// The API's own message for a rejected request (e.g. "Zaloguj się…"), instead of a bare HTTP status.
+fn api_error(err: ureq::Error, fallback: &str) -> anyhow::Error {
+    if let ureq::Error::Status(_, resp) = err {
+        if let Ok(body) = resp.into_json::<serde_json::Value>() {
+            if let Some(detail) = body.get("detail").and_then(|d| d.as_str()) {
+                return anyhow::anyhow!("{detail}");
+            }
+        }
+    }
+    anyhow::anyhow!("{fallback}")
 }
 
 pub fn submit_custom_mod_link(
     api_base: &str,
-    player_uuid: &str,
-    player_name: &str,
+    access_token: &str,
     title: &str,
     source_url: &str,
     description: &str,
 ) -> Result<String> {
     let url = format!("{api_base}/api/v1/custom-mods/submit");
     let body = serde_json::json!({
-        "player_uuid": player_uuid,
-        "player_name": player_name,
         "title": title,
         "source_url": source_url,
         "description": description
     });
     let resp = api_agent(15)
         .post(&url)
+        .set("Authorization", &bearer(access_token))
         .send_json(body)
-        .context("Błąd podczas wysyłania zgłoszenia moda")?;
+        .map_err(|e| api_error(e, "Błąd podczas wysyłania zgłoszenia moda"))?;
     let json: serde_json::Value = resp.into_json()?;
     let id = json.get("id").and_then(|v| v.as_str()).unwrap_or("");
     Ok(id.to_string())
@@ -136,26 +154,24 @@ pub fn submit_custom_mod_link(
 
 pub fn submit_custom_mod_file(
     api_base: &str,
-    player_uuid: &str,
-    player_name: &str,
+    access_token: &str,
     title: &str,
     description: &str,
     jar_path: &Path,
 ) -> Result<String> {
     let filename = jar_path.file_name().and_then(|n| n.to_str()).unwrap_or("mod.jar");
-    let enc_uuid = urlencoding_simple(player_uuid);
-    let enc_name = urlencoding_simple(player_name);
     let enc_title = urlencoding_simple(title);
     let enc_desc = urlencoding_simple(description);
     let enc_file = urlencoding_simple(filename);
-    let url = format!("{api_base}/api/v1/custom-mods/upload?player_uuid={enc_uuid}&player_name={enc_name}&title={enc_title}&description={enc_desc}&filename={enc_file}");
+    let url = format!("{api_base}/api/v1/custom-mods/upload?title={enc_title}&description={enc_desc}&filename={enc_file}");
 
     let file_bytes = fs::read(jar_path).context("Nie udało się odczytać pliku .jar")?;
     let resp = api_agent(45)
         .post(&url)
+        .set("Authorization", &bearer(access_token))
         .set("Content-Type", "application/java-archive")
         .send_bytes(&file_bytes)
-        .context("Błąd podczas wgrywania pliku moda")?;
+        .map_err(|e| api_error(e, "Błąd podczas wgrywania pliku moda"))?;
     let json: serde_json::Value = resp.into_json()?;
     let id = json.get("id").and_then(|v| v.as_str()).unwrap_or("");
     Ok(id.to_string())
@@ -165,93 +181,136 @@ fn urlencoding_simple(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// Synchronizes enabled custom mods into game/mods and deletes unauthorized or disabled mods.
+/// The name a catalog mod is saved under in `mods/`. Characters outside `[A-Za-z0-9._+-]` (spaces,
+/// brackets, apostrophes in CurseForge names) become `_` and long names are shortened, exactly like the
+/// API's `safe_mod_file_name`. Anything that names a directory or a hidden file is refused.
+pub fn local_mod_file_name(name: &str) -> Option<String> {
+    if name.starts_with('.') || name.contains(['/', '\\']) || !name.to_ascii_lowercase().ends_with(".jar") {
+        return None;
+    }
+    let mut safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') { c } else { '_' })
+        .collect();
+    if safe.len() > MAX_MOD_FILE_NAME {
+        let ext = safe.split_off(safe.len() - 4);
+        safe.truncate(MAX_MOD_FILE_NAME - 4);
+        safe.push_str(&ext);
+    }
+    crate::core::safe_relative_path(&format!("mods/{safe}")).ok()?;
+    Some(safe)
+}
+
+const MAX_MOD_FILE_NAME: usize = 128;
+
+/// Catalog entries the launcher is willing to install: HTTPS URL and a real SHA-256.
+fn installable(cm: &CustomMod) -> bool {
+    crate::core::require_https(&cm.download_url).is_ok()
+        && cm.sha256.len() == 64
+        && cm.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn catalog_cache_path(base: &Path) -> std::path::PathBuf {
+    base.join("custom-mods-cache.json")
+}
+
+/// The catalog from the API, remembered on disk. When the API is unreachable the last known catalog is
+/// used, so enabled mods are neither deleted nor left unverified because of an outage.
+pub fn fetch_custom_mods_cached(api_base: &str, base: &Path) -> Result<Vec<CustomMod>> {
+    match fetch_custom_mods(api_base) {
+        Ok(mods) => {
+            if let Ok(text) = serde_json::to_string(&mods) {
+                let _ = fs::create_dir_all(base);
+                let _ = fs::write(catalog_cache_path(base), text);
+            }
+            Ok(mods)
+        }
+        Err(e) => {
+            let cached = fs::read_to_string(catalog_cache_path(base))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Vec<CustomMod>>(&t).ok());
+            cached.ok_or(e)
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ModSyncReport {
+    /// Jars deleted from `mods/` because they are neither in the pack nor a verified enabled custom mod.
+    pub removed: Vec<String>,
+    /// Enabled custom mods that could not be downloaded or verified this time (titles).
+    pub failed: Vec<String>,
+}
+
+/// Installs enabled custom mods into `mods/` and deletes every other jar the pack does not list.
+///
+/// A custom mod only counts as allowed once its file on disk has the catalog's SHA-256, so a failed
+/// download can never be used to keep an arbitrary jar under an approved name. Download failures are
+/// reported, not returned: they must not stop the cleanup below.
 pub fn sync_and_enforce_mods(
     game_root: &Path,
     manifest_files: &[PackFile],
     approved_mods: &[CustomMod],
     enabled_mod_ids: &[String],
-) -> Result<Vec<String>> {
+) -> Result<ModSyncReport> {
     let mods_dir = game_root.join("mods");
     fs::create_dir_all(&mods_dir)?;
-
+    let mut report = ModSyncReport::default();
     let mut allowed_filenames = HashSet::new();
 
-    // 1. Official manifest mods
+    // 1. Official manifest mods (their content is verified by sync_pack just before).
     for mf in manifest_files {
-        if mf.path.starts_with("mods/") {
-            let name = mf.path.trim_start_matches("mods/").to_lowercase();
-            allowed_filenames.insert(name);
+        if let Some(name) = mf.path.strip_prefix("mods/") {
+            allowed_filenames.insert(name.to_lowercase());
         }
     }
 
-    // 2. Download enabled approved custom mods
+    // 2. Enabled approved custom mods, allowed only when verified.
+    let agent = download_agent();
     for cm in approved_mods {
         let is_enabled = enabled_mod_ids.iter().any(|id| id == &cm.mod_id || id == &cm.id);
-        if is_enabled {
-            let file_lower = cm.file_name.to_lowercase();
-            allowed_filenames.insert(file_lower);
-
-            let target = mods_dir.join(&cm.file_name);
-            let mut needs_download = true;
-            if target.is_file() {
-                if let Ok(hash) = calculate_file_sha256(&target) {
-                    if hash.eq_ignore_ascii_case(&cm.sha256) {
-                        needs_download = false;
-                    }
-                }
-            }
-
-            if needs_download {
-                let temp = mods_dir.join(format!(".dl-{}", cm.file_name));
-                let resp = download_agent().get(&cm.download_url).call()?;
-                let mut reader = resp.into_reader();
-                let mut file = fs::File::create(&temp)?;
-                std::io::copy(&mut reader, &mut file)?;
-                drop(file);
-
-                let hash = calculate_file_sha256(&temp)?;
-                if !hash.eq_ignore_ascii_case(&cm.sha256) {
-                    let _ = fs::remove_file(&temp);
-                    bail!("Pobrany custom mod {} ma nieprawidłową sumę SHA-256", cm.file_name);
-                }
-                fs::rename(&temp, &target)?;
-            }
+        if !is_enabled {
+            continue;
+        }
+        let Some(file_name) = local_mod_file_name(&cm.file_name).filter(|_| installable(cm)) else {
+            report.failed.push(cm.title.clone());
+            continue;
+        };
+        let target = mods_dir.join(&file_name);
+        let verified = fastio::matches_uncached(&target, Algo::Sha256, &cm.sha256)
+            || download_checked(
+                &agent,
+                &cm.download_url,
+                &target,
+                Algo::Sha256,
+                Some(&cm.sha256.to_ascii_lowercase()),
+                MAX_CUSTOM_MOD_BYTES,
+            )
+            .is_ok();
+        if verified {
+            allowed_filenames.insert(file_name.to_lowercase());
+        } else {
+            report.failed.push(cm.title.clone());
         }
     }
 
-    // 3. Scan mods directory and delete ANY .jar not authorized
-    let mut removed = Vec::new();
-    if let Ok(entries) = fs::read_dir(&mods_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(ext) = path.extension() {
-                    if ext.eq_ignore_ascii_case("jar") {
-                        let fname = entry.file_name().to_string_lossy().to_lowercase();
-                        if !allowed_filenames.contains(&fname) {
-                            let _ = fs::remove_file(&path);
-                            removed.push(entry.file_name().to_string_lossy().to_string());
-                        }
-                    }
-                }
-            }
+    // 3. Delete every jar that is not allowed — always, whatever happened above.
+    for entry in fs::read_dir(&mods_dir)?.flatten() {
+        let path = entry.path();
+        let is_jar = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jar"));
+        if !is_jar || !path.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !allowed_filenames.contains(&fname.to_lowercase()) {
+            fs::remove_file(&path).with_context(|| format!("Nie można usunąć niedozwolonego moda {fname}"))?;
+            report.removed.push(fname);
         }
     }
-
-    Ok(removed)
+    report.removed.sort();
+    Ok(report)
 }
 
-fn calculate_file_sha256(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16384];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
+/// Sanity bound only. Uploads are capped at 64 MB by the API, but link-submitted mods (e.g. a Modrinth
+/// CDN jar) are not, and some content mods are larger; the SHA-256 check is what makes a download safe.
+const MAX_CUSTOM_MOD_BYTES: u64 = 512 * 1024 * 1024;

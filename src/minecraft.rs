@@ -1,4 +1,5 @@
-use crate::core::{Manifest, require_https, safe_join, safe_name};
+use crate::core::{Manifest, download_checked, safe_join, safe_name};
+use crate::fastio::{self, Algo};
 use crate::java_runtime::{ensure_java, game_executable};
 use crate::microsoft::MinecraftProfile;
 use crate::version::VERSION;
@@ -8,7 +9,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -136,48 +137,28 @@ pub fn maven_coord_to_path(coord: &str) -> Result<String> {
     Ok(format!("{group}/{artifact}/{version}/{file_name}"))
 }
 
-fn download_verified(agent: &ureq::Agent, url: &str, dest: &Path, sha1_hex: Option<&str>) -> Result<()> {
-    require_https(url)?;
-    if let Some(expected) = sha1_hex.filter(|s| !s.is_empty()) {
-        if dest.is_file() {
-            let mut buf = Vec::new();
-            if File::open(dest).and_then(|mut f| f.read_to_end(&mut buf)).is_ok() {
-                let mut h = sha1_smol::Sha1::new();
-                h.update(&buf);
-                if h.digest().to_string().eq_ignore_ascii_case(expected) {
-                    return Ok(());
-                }
-            }
-        }
-    } else if dest.is_file() {
-        return Ok(());
-    }
+/// Mojang/Fabric files are at most a few hundred MB (the client jar is ~30 MB).
+const MAX_GAME_FILE: u64 = 1024 * 1024 * 1024;
 
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+fn download_verified(agent: &ureq::Agent, url: &str, dest: &Path, sha1_hex: Option<&str>) -> Result<()> {
+    match sha1_hex.filter(|s| !s.is_empty()) {
+        Some(expected) if fastio::matches(dest, Algo::Sha1, expected) => return Ok(()),
+        None if dest.is_file() => return Ok(()),
+        _ => {}
     }
-    let resp = agent.get(url).call().map_err(|e| anyhow!("Pobieranie {url}: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader().read_to_end(&mut bytes)?;
-    if let Some(expected) = sha1_hex.filter(|s| !s.is_empty()) {
-        let mut h = sha1_smol::Sha1::new();
-        h.update(&bytes);
-        if !h.digest().to_string().eq_ignore_ascii_case(expected) {
-            bail!("Błąd sumy SHA-1 dla pobranego pliku: {}", dest.display());
-        }
-    }
-    let tmp = dest.with_extension("part");
-    {
-        let mut out = File::create(&tmp)?;
-        out.write_all(&bytes)?;
-    }
-    fs::rename(&tmp, dest)?;
-    Ok(())
+    download_checked(agent, url, dest, Algo::Sha1, sha1_hex, MAX_GAME_FILE)
 }
 
-fn install_libraries(agent: &ureq::Agent, version_json: &serde_json::Value, root: &Path) -> Result<()> {
+struct LibraryJob {
+    url: String,
+    dest: PathBuf,
+    sha1: Option<String>,
+}
+
+fn library_jobs(version_json: &serde_json::Value, root: &Path) -> Result<Vec<LibraryJob>> {
+    let mut jobs = Vec::new();
     let Some(libs) = version_json.get("libraries").and_then(|v| v.as_array()) else {
-        return Ok(());
+        return Ok(jobs);
     };
     let libs_dir = root.join("libraries");
     for lib in libs {
@@ -194,22 +175,35 @@ fn install_libraries(agent: &ureq::Agent, version_json: &serde_json::Value, root
                 .get("url")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("Brak url w artifact"))?;
-            let sha1 = artifact.get("sha1").and_then(|v| v.as_str());
-            let dest = safe_join(&libs_dir, path)?;
-            download_verified(agent, url, &dest, sha1)?;
+            jobs.push(LibraryJob {
+                url: url.to_string(),
+                dest: safe_join(&libs_dir, path)?,
+                sha1: artifact.get("sha1").and_then(|v| v.as_str()).map(String::from),
+            });
         } else if let Some(name) = lib.get("name").and_then(|v| v.as_str()) {
             let rel_path = maven_coord_to_path(name)?;
             let base_url = lib
                 .get("url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("https://libraries.minecraft.net/");
-            let full_url = format!("{}/{rel_path}", base_url.trim_end_matches('/'));
-            let sha1 = lib.get("sha1").and_then(|v| v.as_str());
-            let dest = safe_join(&libs_dir, &rel_path)?;
-            download_verified(agent, &full_url, &dest, sha1)?;
+            jobs.push(LibraryJob {
+                url: format!("{}/{rel_path}", base_url.trim_end_matches('/')),
+                dest: safe_join(&libs_dir, &rel_path)?,
+                sha1: lib.get("sha1").and_then(|v| v.as_str()).map(String::from),
+            });
         }
     }
-    Ok(())
+    // One worker per destination: a path listed twice would have two workers writing the same .part.
+    let mut seen = std::collections::HashSet::new();
+    jobs.retain(|job| seen.insert(job.dest.clone()));
+    Ok(jobs)
+}
+
+fn install_libraries(agent: &ureq::Agent, version_json: &serde_json::Value, root: &Path) -> Result<()> {
+    let jobs = library_jobs(version_json, root)?;
+    fastio::parallel_try(&jobs, fastio::DOWNLOAD_THREADS, |_, _| {}, |job| {
+        download_verified(agent, &job.url, &job.dest, job.sha1.as_deref())
+    })
 }
 
 pub fn install_minecraft_version<F>(mc_version: &str, root: &Path, mut report: F) -> Result<()>
@@ -276,27 +270,62 @@ where
         let idx_raw = fs::read_to_string(&idx_path)?;
         let idx_json: serde_json::Value = serde_json::from_str(&idx_raw)?;
         if let Some(objects) = idx_json.get("objects").and_then(|o| o.as_object()) {
-            let total = objects.len();
-            for (i, (_name, obj)) in objects.iter().enumerate() {
-                let Some(hash) = obj.get("hash").and_then(|h| h.as_str()) else {
-                    continue;
-                };
-                if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-                let prefix = &hash[0..2];
-                let dest = root.join("assets/objects").join(prefix).join(hash);
-                if !dest.is_file() {
-                    if i % 50 == 0 || i + 1 == total {
-                        report(&format!("Pobieranie zasobów gry · {}/{total}", i + 1));
-                    }
-                    let obj_url = format!("{MOJANG_RESOURCES_BASE}/{prefix}/{hash}");
-                    download_verified(&agent, &obj_url, &dest, Some(hash))?;
-                }
-            }
+            // Asset objects are content-addressed and written atomically, so an existing file is complete.
+            let missing: Vec<(String, PathBuf)> = objects
+                .values()
+                .filter_map(|obj| obj.get("hash").and_then(|h| h.as_str()))
+                .filter(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|hash| (hash.to_string(), root.join("assets/objects").join(&hash[0..2]).join(hash)))
+                .filter(|(_, dest)| !dest.is_file())
+                // Several asset names share one hash; download each object once.
+                .collect::<std::collections::BTreeMap<String, PathBuf>>()
+                .into_iter()
+                .collect();
+            fastio::parallel_try(
+                &missing,
+                fastio::DOWNLOAD_THREADS * 2,
+                |done, total| report(&format!("Pobieranie zasobów gry · {done}/{total}")),
+                |(hash, dest)| {
+                    let obj_url = format!("{MOJANG_RESOURCES_BASE}/{}/{hash}", &hash[0..2]);
+                    download_verified(&agent, &obj_url, dest, Some(hash))
+                },
+            )?;
         }
     }
     Ok(())
+}
+
+/// Resolved loader version ids, so a pinned (or previously resolved) loader starts without the network.
+fn loader_cache_path(root: &Path) -> PathBuf {
+    root.join("versions").join(".zakoland-loaders.json")
+}
+
+fn loader_cache_get(root: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(loader_cache_path(root)).ok()?;
+    let map: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let id = map.get(key)?.as_str()?.to_string();
+    safe_name(&id).ok()?;
+    let json = root.join("versions").join(&id).join(format!("{id}.json"));
+    json.is_file().then_some(id)
+}
+
+fn loader_cache_put(root: &Path, keys: &[String], id: &str) {
+    let path = loader_cache_path(root);
+    let mut map = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
+        .unwrap_or_default();
+    for k in keys {
+        map.insert(k.clone(), serde_json::Value::String(id.to_string()));
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&map) {
+        let _ = fs::write(path, text);
+    }
+}
+
+fn read_version_json(root: &Path, id: &str) -> Result<serde_json::Value> {
+    let path = root.join("versions").join(id).join(format!("{id}.json"));
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
 pub fn install_mod_loader<F>(manifest: &Manifest, root: &Path, mut report: F) -> Result<String>
@@ -315,34 +344,56 @@ where
         "quilt" => ("https://meta.quiltmc.org/v3", "https://maven.quiltmc.org/repository/release/"),
         _ => bail!("Nieobsługiwany loader modów: {}", manifest.loader),
     };
+    let mc = &manifest.minecraft_version;
+    let pinned = manifest.loader_version.trim();
+    let latest_key = format!("{loader}:{mc}:latest");
 
-    let loader_version = if !manifest.loader_version.trim().is_empty() {
-        manifest.loader_version.trim().to_string()
-    } else {
-        let list_url = format!(
-            "{meta_base}/versions/loader/{}",
-            manifest.minecraft_version
-        );
-        let arr: serde_json::Value = agent.get(&list_url).call()?.into_json()?;
-        arr.as_array()
-            .and_then(|a| a.first())
-            .and_then(|item| item.get("loader"))
-            .and_then(|l| l.get("version"))
+    // A pinned loader profile never changes: once written, reuse it without asking the loader's servers.
+    if !pinned.is_empty() {
+        if let Some(id) = loader_cache_get(root, &format!("{loader}:{mc}:{pinned}")) {
+            install_libraries(&agent, &read_version_json(root, &id)?, root)?;
+            return Ok(id);
+        }
+    }
+
+    let fetched = (|| -> Result<(String, String, serde_json::Value)> {
+        let loader_version = if !pinned.is_empty() {
+            pinned.to_string()
+        } else {
+            let list_url = format!("{meta_base}/versions/loader/{mc}");
+            let arr: serde_json::Value = agent.get(&list_url).call()?.into_json()?;
+            arr.as_array()
+                .and_then(|a| a.first())
+                .and_then(|item| item.get("loader"))
+                .and_then(|l| l.get("version"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Nie znaleziono wersji loadera {} dla {mc}", manifest.loader))?
+                .to_string()
+        };
+        safe_name(&loader_version)?;
+        let profile_url = format!("{meta_base}/versions/loader/{mc}/{loader_version}/profile/json");
+        let profile_json: serde_json::Value = agent.get(&profile_url).call()?.into_json()?;
+        let version_id = profile_json
+            .get("id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("Nie znaleziono wersji loadera {} dla {}", manifest.loader, manifest.minecraft_version))?
-            .to_string()
-    };
+            .ok_or_else(|| anyhow!("Brak id w profilu loadera."))?
+            .to_string();
+        Ok((loader_version, version_id, profile_json))
+    })();
 
-    let profile_url = format!(
-        "{meta_base}/versions/loader/{}/{loader_version}/profile/json",
-        manifest.minecraft_version
-    );
-    let mut profile_json: serde_json::Value = agent.get(&profile_url).call()?.into_json()?;
-    let version_id = profile_json
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Brak id w profilu loadera."))?
-        .to_string();
+    let (loader_version, version_id, mut profile_json) = match fetched {
+        Ok(v) => v,
+        Err(e) => {
+            // Loader servers unreachable: an already-installed latest loader is good enough to play.
+            if pinned.is_empty() {
+                if let Some(id) = loader_cache_get(root, &latest_key) {
+                    install_libraries(&agent, &read_version_json(root, &id)?, root)?;
+                    return Ok(id);
+                }
+            }
+            return Err(e);
+        }
+    };
 
     // Ensure default maven URL on loader libraries if missing
     if let Some(libs) = profile_json.get_mut("libraries").and_then(|l| l.as_array_mut()) {
@@ -362,17 +413,24 @@ where
     fs::write(&ver_json_path, serde_json::to_string_pretty(&profile_json)?)?;
 
     install_libraries(&agent, &profile_json, root)?;
+    let mut keys = vec![format!("{loader}:{mc}:{loader_version}")];
+    if pinned.is_empty() {
+        keys.push(latest_key);
+    }
+    loader_cache_put(root, &keys, &version_id);
     Ok(version_id)
 }
 
-pub fn install_game<F>(manifest: &Manifest, root: &Path, mut report: F) -> Result<String>
+/// Installs the game and returns the version id to launch plus the Java to launch it with.
+pub fn install_game<F>(manifest: &Manifest, root: &Path, mut report: F) -> Result<(String, PathBuf)>
 where
     F: FnMut(&str),
 {
     fs::create_dir_all(root)?;
     install_minecraft_version(&manifest.minecraft_version, root, &mut report)?;
-    let _java = ensure_java(&manifest.minecraft_version, root, &mut report)?;
-    install_mod_loader(manifest, root, &mut report)
+    let java = ensure_java(&manifest.minecraft_version, root, &mut report)?;
+    let version_id = install_mod_loader(manifest, root, &mut report)?;
+    Ok((version_id, java))
 }
 
 fn load_version_chain(root: &Path, version_id: &str) -> Result<Vec<serde_json::Value>> {
@@ -439,22 +497,18 @@ pub fn supports_quick_play(mc_version: &str) -> bool {
     false
 }
 
-pub fn launch_game<F>(
+pub fn launch_game(
     manifest: &Manifest,
     root: &Path,
     version_id: &str,
+    java: &Path,
     profile: &MinecraftProfile,
     memory_gb: u32,
-    mut report: F,
-) -> Result<RunningGame>
-where
-    F: FnMut(&str),
-{
+) -> Result<RunningGame> {
     if profile.access_token.trim().is_empty() || profile.id.trim().is_empty() {
         bail!("Brak ważnej sesji Minecraft.");
     }
-    let java = ensure_java(&manifest.minecraft_version, root, &mut report)?;
-    let java_bin = game_executable(&java);
+    let java_bin = game_executable(java);
 
     let chain = load_version_chain(root, version_id)?;
     let base_ver = chain.first().ok_or_else(|| anyhow!("Brak wersji bazowej"))?;
@@ -711,5 +765,14 @@ mod tests {
             format!("{}:{}:{}", parts[2], parts[0], parts[1]).as_bytes(),
         );
         assert_eq!(parts[3], expected_hmac);
+    }
+
+    #[test]
+    fn library_jobs_lists_each_destination_once() {
+        let lib = serde_json::json!({"downloads": {"artifact": {
+            "path": "a/b/c.jar", "url": "https://x.example/c.jar", "sha1": "0".repeat(40)}}});
+        let json = serde_json::json!({"libraries": [lib.clone(), lib]});
+        let jobs = library_jobs(&json, Path::new("/tmp/root")).unwrap();
+        assert_eq!(jobs.len(), 1);
     }
 }

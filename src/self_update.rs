@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::time::{Duration, SystemTime};
 
 pub const MAX_ARCHIVE: u64 = 1024 * 1024 * 1024;
 pub const MAX_UNPACKED: u64 = 3 * MAX_ARCHIVE;
@@ -57,7 +58,7 @@ pub fn platform_key() -> Result<String> {
 }
 
 pub fn install_root() -> Result<PathBuf> {
-    let executable = std::env::current_exe()?.canonicalize()?;
+    let executable = crate::winpath::canonical(&std::env::current_exe()?)?;
     if cfg!(target_os = "macos") {
         let Some(root) = executable.ancestors().nth(3) else {
             bail!("Uruchom launcher z pakietu .app.");
@@ -237,12 +238,13 @@ where
     F: FnMut(&str),
 {
     let root = install_root()?;
-    let Some(release) = latest_release(api_url, VERSION, None)? else {
-        return Ok(None);
-    };
     let parent = root
         .parent()
         .ok_or_else(|| anyhow!("Brak katalogu nadrzędnego."))?;
+    cleanup_stale_stages(parent, Duration::from_secs(10 * 60));
+    let Some(release) = latest_release(api_url, VERSION, None)? else {
+        return Ok(None);
+    };
     let stage_dir = tempfile::Builder::new()
         .prefix(".zakoland-update-")
         .tempdir_in(parent)?
@@ -257,15 +259,24 @@ where
         } else {
             "ZakolandLauncher"
         };
-        unpack(&archive, &stage_dir.join("unpacked"), root_name)?;
+        let unpacked = unpack(&archive, &stage_dir.join("unpacked"), root_name)?;
         let _ = fs::remove_file(&archive);
         let helper_name = if cfg!(windows) {
             "ZakolandUpdater.exe"
         } else {
             "ZakolandUpdater"
         };
-        let cur_exe = std::env::current_exe()?.canonicalize()?;
-        let bundled_helper = if cfg!(target_os = "macos") {
+        let cur_exe = crate::winpath::canonical(&std::env::current_exe()?)?;
+        // Prefer the updater shipped with the new release, so fixes to it apply to the very update
+        // that delivers them instead of one release later.
+        let new_helper = if cfg!(target_os = "macos") {
+            unpacked.join("Contents/MacOS").join(helper_name)
+        } else {
+            unpacked.join(helper_name)
+        };
+        let bundled_helper = if new_helper.is_file() {
+            new_helper
+        } else if cfg!(target_os = "macos") {
             cur_exe
                 .parent()
                 .unwrap_or(Path::new("."))
@@ -279,7 +290,15 @@ where
         } else {
             cur_exe.parent().unwrap_or(Path::new(".")).join(helper_name)
         };
-        fs::copy(&bundled_helper, stage_dir.join(helper_name))?;
+        let staged_helper = stage_dir.join(helper_name);
+        fs::copy(&bundled_helper, &staged_helper)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&staged_helper)?.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            fs::set_permissions(&staged_helper, perms)?;
+        }
         Ok(PreparedUpdate {
             version: release.version,
             stage: stage_dir.clone(),
@@ -291,6 +310,33 @@ where
         let _ = fs::remove_dir_all(&stage_dir);
     }
     res.map(Some)
+}
+
+/// Removes update stages left next to the install. On Windows the updater runs from its stage and cannot
+/// delete it, and a failed install leaves a whole unpacked release behind. Stages younger than `min_age`
+/// are kept: the updater that just relaunched us may still be running from one.
+pub fn cleanup_stale_stages(parent: &Path, min_age: Duration) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".zakoland-update-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 pub fn start_install(update: &PreparedUpdate) -> Result<Child> {

@@ -1,12 +1,18 @@
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use crate::fastio::{self, Algo};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use url::Url;
+
+static RESERVED_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$").unwrap());
+static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$").unwrap());
+static SHA256_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 
 pub const APP_NAME: &str = "ZakolandLauncher";
 pub const MAX_MANIFEST_BYTES: usize = 2_000_000;
@@ -65,7 +71,7 @@ pub fn safe_relative_path(value: &str) -> Result<PathBuf> {
     if parts.len() < 2 || !ALLOWED_ROOTS.contains(&parts[0]) {
         bail!("Niedozwolona ścieżka paczki: {value}");
     }
-    let reserved_re = Regex::new(r"^(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$").unwrap();
+    let reserved_re = &*RESERVED_NAME_RE;
     let mut out = PathBuf::new();
     for part in parts {
         if part.is_empty()
@@ -169,7 +175,7 @@ impl Manifest {
         if !matches!(loader, "fabric" | "forge" | "neoforge" | "quilt") {
             bail!("Nieobsługiwany loader.");
         }
-        let version_re = Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$").unwrap();
+        let version_re = &*VERSION_RE;
         let mc_version = obj["minecraft_version"].as_str().unwrap();
         if !version_re.is_match(mc_version) {
             bail!("Nieprawidłowa wersja Minecraft.");
@@ -224,7 +230,7 @@ impl Manifest {
         if raw_files.len() > 2000 {
             bail!("Manifest musi zawierać listę plików (maks. 2000).");
         }
-        let sha_re = Regex::new(r"^[0-9a-f]{64}$").unwrap();
+        let sha_re = &*SHA256_RE;
         let mut files = Vec::with_capacity(raw_files.len());
         let mut seen = HashSet::new();
         for item in raw_files {
@@ -312,6 +318,76 @@ pub fn download_to_file(url: &str, target: &Path, limit: usize) -> Result<()> {
     Ok(())
 }
 
+/// `<dest>.part` next to the target, unique per file so parallel downloads into one folder never collide.
+pub fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+/// Streams `url` into `<dest>.part`, hashing on the fly, and renames it into place only when the size
+/// limit holds and the hash (if given) matches. A crash mid-download never leaves a truncated `dest`.
+pub fn download_checked(
+    agent: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    algo: Algo,
+    expected: Option<&str>,
+    limit: u64,
+) -> Result<()> {
+    require_https(url)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let response = agent.get(url).call().map_err(|e| anyhow!("Pobieranie {url}: {e}"))?;
+    require_https(response.get_url())?;
+    let mut reader = response.into_reader();
+    let tmp = part_path(dest);
+    let res = (|| -> Result<String> {
+        let mut out = File::create(&tmp)?;
+        let mut sha1 = sha1_smol::Sha1::new();
+        let mut sha256 = <sha2::Sha256 as sha2::Digest>::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > limit {
+                bail!("Pobrany plik przekracza dozwolony rozmiar.");
+            }
+            match algo {
+                Algo::Sha1 => sha1.update(&buf[..n]),
+                Algo::Sha256 => sha2::Digest::update(&mut sha256, &buf[..n]),
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()?;
+        Ok(match algo {
+            Algo::Sha1 => sha1.digest().to_string(),
+            Algo::Sha256 => format!("{:x}", sha2::Digest::finalize(sha256)),
+        })
+    })();
+    let actual = match res {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if let Some(exp) = expected.filter(|e| !e.is_empty()) {
+        if !actual.eq_ignore_ascii_case(exp) {
+            let _ = fs::remove_file(&tmp);
+            bail!("Błędna suma kontrolna pobranego pliku: {}", dest.display());
+        }
+    }
+    fs::rename(&tmp, dest)?;
+    fastio::remember(dest, algo, &actual);
+    Ok(())
+}
+
 pub fn fetch_manifest(url: &str) -> Result<Manifest> {
     let bytes = read_limited(url, MAX_MANIFEST_BYTES)?;
     let val: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -319,25 +395,30 @@ pub fn fetch_manifest(url: &str) -> Result<Manifest> {
 }
 
 pub fn file_sha256(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    Ok(format!("{digest:x}"))
+    Ok(fastio::file_hash(path, Algo::Sha256)?)
 }
 
-pub fn sync_pack<F>(
+pub fn sync_pack<F>(manifest: &Manifest, root: &Path, progress: F, preserve_config: bool) -> Result<usize>
+where
+    F: FnMut(&str, usize, usize),
+{
+    sync_pack_with(manifest, root, progress, preserve_config, false)
+}
+
+/// Like [`sync_pack`], but re-reads every file instead of trusting the hash cache (used by "Napraw").
+pub fn sync_pack_verified<F>(manifest: &Manifest, root: &Path, progress: F, preserve_config: bool) -> Result<usize>
+where
+    F: FnMut(&str, usize, usize),
+{
+    sync_pack_with(manifest, root, progress, preserve_config, true)
+}
+
+fn sync_pack_with<F>(
     manifest: &Manifest,
     root: &Path,
     mut progress: F,
     preserve_config: bool,
+    verify_all: bool,
 ) -> Result<usize>
 where
     F: FnMut(&str, usize, usize),
@@ -373,6 +454,8 @@ where
     let stage = stage_dir.path();
     let mut replacements: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
 
+    // (target, staged download, manifest entry)
+    let mut needed: Vec<(PathBuf, PathBuf, &PackFile)> = Vec::new();
     for (idx, item) in manifest.files.iter().enumerate() {
         let index = idx + 1;
         let rel = safe_relative_path(&item.path)?;
@@ -381,22 +464,35 @@ where
         if preserve_config && item.path.starts_with("config/") && target.is_file() {
             continue;
         }
-        if target.is_file() {
-            if let Ok(existing_hash) = file_sha256(&target) {
-                if existing_hash == item.sha256 {
-                    continue;
-                }
-            }
+        // Mods decide what the game loads, so they are always re-hashed: the cache is user-writable.
+        let up_to_date = if verify_all || item.path.starts_with("mods/") {
+            fastio::matches_uncached(&target, Algo::Sha256, &item.sha256)
+        } else {
+            fastio::matches(&target, Algo::Sha256, &item.sha256)
+        };
+        if up_to_date {
+            continue;
         }
         if target.exists() && !target.is_file() {
             bail!("Ścieżka pliku jest katalogiem: {}", item.path);
         }
-        let download = stage.join(format!("download-{index}"));
-        download_to_file(&item.url, &download, MAX_FILE_BYTES)?;
-        let dl_hash = file_sha256(&download)?;
-        if dl_hash != item.sha256 {
-            bail!("Suma SHA-256 nie zgadza się: {}", item.path);
-        }
+        needed.push((target, stage.join(format!("download-{index}")), item));
+    }
+
+    // Empty path = download phase; the counters are then downloads done / downloads needed.
+    let agent = crate::net::download_agent();
+    fastio::parallel_try(
+        &needed,
+        fastio::DOWNLOAD_THREADS,
+        |done, count| progress("", done, count),
+        |(_, download, item)| {
+            download_checked(&agent, &item.url, download, Algo::Sha256, Some(&item.sha256), MAX_FILE_BYTES as u64)
+                .map_err(|e| anyhow!("{}: {e}", item.path))
+        },
+    )?;
+    let mut fresh: Vec<(PathBuf, String)> = Vec::new();
+    for (target, download, item) in needed {
+        fresh.push((target.clone(), item.sha256.clone()));
         replacements.push((target, Some(download)));
     }
 
@@ -415,12 +511,8 @@ where
         let Ok(target) = ensure_no_symlink(root, &rel) else {
             continue;
         };
-        if target.is_file() {
-            if let Ok(actual_hash) = file_sha256(&target) {
-                if &actual_hash == previous_hash {
-                    removals.push((target, None));
-                }
-            }
+        if fastio::matches(&target, Algo::Sha256, previous_hash) {
+            removals.push((target, None));
         }
     }
 
@@ -468,6 +560,10 @@ where
         return Err(err);
     }
 
+    // The hash was recorded under the staged path; record it under the final one too.
+    for (target, sha256) in &fresh {
+        fastio::remember(target, Algo::Sha256, sha256);
+    }
     Ok(replaced_count)
 }
 

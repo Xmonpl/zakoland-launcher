@@ -258,3 +258,66 @@ fn test_offline_account() {
     assert_eq!(p.id, offline_uuid("Kowboj"));
     assert!(p.offline.as_ref().unwrap().register);
 }
+
+#[test]
+fn test_winpath_strips_verbatim_prefix() {
+    use zakoland_launcher::winpath::simplify_str;
+    assert_eq!(simplify_str(r"\\?\C:\Users\a\Zakoland Launcher\app"), r"C:\Users\a\Zakoland Launcher\app");
+    assert_eq!(simplify_str(r"\\?\UNC\server\share\app"), r"\\server\share\app");
+    assert_eq!(simplify_str(r"\\?\Volume{abc}\app"), r"\\?\Volume{abc}\app");
+    assert_eq!(simplify_str(r"C:\plain"), r"C:\plain");
+    assert_eq!(simplify_str("/Applications/ZakolandLauncher.app"), "/Applications/ZakolandLauncher.app");
+}
+
+#[test]
+fn test_cleanup_stale_update_stages() {
+    use std::time::Duration;
+    use zakoland_launcher::self_update::cleanup_stale_stages;
+    let dir = TempDir::new().unwrap();
+    let stage = dir.path().join(".zakoland-update-abc");
+    fs::create_dir_all(stage.join("unpacked")).unwrap();
+    fs::write(stage.join("ZakolandUpdater"), b"x").unwrap();
+    let app = dir.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+
+    cleanup_stale_stages(dir.path(), Duration::from_secs(3600));
+    assert!(stage.exists(), "fresh stage must survive");
+
+    cleanup_stale_stages(dir.path(), Duration::ZERO);
+    assert!(!stage.exists());
+    assert!(app.exists(), "install dir must never be touched");
+}
+
+#[test]
+fn test_hash_cache_notices_changed_files() {
+    use zakoland_launcher::fastio::{Algo, file_hash, hash_file_uncached};
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.bin");
+    fs::write(&f, b"one").unwrap();
+    let first = file_hash(&f, Algo::Sha256).unwrap();
+    assert_eq!(first, hash_file_uncached(&f, Algo::Sha256).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&f, b"two!").unwrap();
+    let second = file_hash(&f, Algo::Sha256).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(second, hash_file_uncached(&f, Algo::Sha256).unwrap());
+    assert_eq!(file_hash(&f, Algo::Sha1).unwrap().len(), 40);
+}
+
+#[test]
+fn test_parallel_try_runs_all_and_reports_first_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zakoland_launcher::fastio::parallel_try;
+    let items: Vec<usize> = (0..200).collect();
+    let sum = AtomicUsize::new(0);
+    let mut last = (0, 0);
+    parallel_try(&items, 8, |d, t| last = (d, t), |i| {
+        sum.fetch_add(*i, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sum.load(Ordering::SeqCst), (0..200).sum::<usize>());
+    assert_eq!(last, (200, 200));
+    let err = parallel_try(&items, 4, |_, _| {}, |i| if *i == 50 { anyhow::bail!("boom") } else { Ok(()) });
+    assert_eq!(err.unwrap_err().to_string(), "boom");
+}

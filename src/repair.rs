@@ -1,4 +1,4 @@
-use crate::core::{Manifest, ensure_no_symlink, sync_pack};
+use crate::core::{Manifest, ensure_no_symlink, sync_pack_verified};
 use crate::minecraft::install_game;
 use anyhow::Result;
 use std::fs;
@@ -40,7 +40,7 @@ where
         report("Odtwarzanie Minecrafta i loadera oraz sprawdzanie zasobów…");
         installer(manifest, root, &mut report)?;
         report("Sprawdzanie modów i plików paczki…");
-        let count = sync_pack(
+        let count = sync_pack_verified(
             manifest,
             root,
             |_path, index, total| {
@@ -90,7 +90,7 @@ where
     repair_game_with_installer(
         manifest,
         root,
-        |m, r, rep| install_game(m, r, |msg| rep(msg)),
+        |m, r, rep| install_game(m, r, |msg| rep(msg)).map(|(id, _java)| id),
         report,
     )
 }

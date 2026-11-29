@@ -39,6 +39,10 @@ ureq = { version = "2.10", features = ["json"] }
 url = "2.5"
 uuid = { version = "1.10", features = ["v4"] }
 
+# Windows Credential Manager for the Microsoft session and the non-premium account (src/secrets.rs).
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
 # grid 0.18 (gpui → taffy =0.9.0) z poprawką przepełnienia w expand_rows/expand_cols z grid 1.0.1 (RUSTSEC / GHSA
 # „Integer Overflow in Grid::expand_rows”). Usunąć, gdy gpui przejdzie na taffy z grid >= 1.0.1.
 [patch.crates-io]
