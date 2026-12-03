@@ -497,15 +497,11 @@ pub fn supports_quick_play(mc_version: &str) -> bool {
     false
 }
 
-/// Sterta i GC. Klient tworzy ~1,6 GB/s krótkich obiektów (profil spark 2026-12-03): domyślny G1
-/// zatrzymywał grę na ~8 ms co 0,6 s. Generacyjny ZGC (Java 25) ma przerwy < 1 ms, ale potrzebuje zapasu
-/// sterty — przy mniej niż 4 GB zostaje G1.
+/// Sterta: tylko -Xmx, domyślny G1. Próba z -Xms = -Xmx i ZGC (0.9.5) rezerwowała od razu całą stertę,
+/// a ZGC zapełnia ją przed sprzątaniem — na Macu 16 GB to wpędziło system w swap i dało większe spadki
+/// niż krótkie przerwy G1 (profil spark 2026-12-03).
 fn memory_jvm_args(memory_gb: u32) -> Vec<String> {
-    let mut args = vec![format!("-Xms{memory_gb}G"), format!("-Xmx{memory_gb}G")];
-    if memory_gb >= 4 {
-        args.push("-XX:+UseZGC".to_string());
-    }
-    args
+    vec![format!("-Xmx{memory_gb}G")]
 }
 
 /// Lżejsze ustawienia grafiki dla nowej instalacji. Istniejącego `options.txt` nigdy nie ruszamy.
@@ -773,9 +769,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zgc_only_with_enough_heap() {
-        assert_eq!(memory_jvm_args(3), vec!["-Xms3G", "-Xmx3G"]);
-        assert_eq!(memory_jvm_args(6), vec!["-Xms6G", "-Xmx6G", "-XX:+UseZGC"]);
+    fn heap_grows_on_demand_with_default_gc() {
+        assert_eq!(memory_jvm_args(8), vec!["-Xmx8G"]);
     }
 
     #[test]
