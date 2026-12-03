@@ -497,6 +497,31 @@ pub fn supports_quick_play(mc_version: &str) -> bool {
     false
 }
 
+/// Sterta i GC. Klient tworzy ~1,6 GB/s krótkich obiektów (profil spark 2026-12-03): domyślny G1
+/// zatrzymywał grę na ~8 ms co 0,6 s. Generacyjny ZGC (Java 25) ma przerwy < 1 ms, ale potrzebuje zapasu
+/// sterty — przy mniej niż 4 GB zostaje G1.
+fn memory_jvm_args(memory_gb: u32) -> Vec<String> {
+    let mut args = vec![format!("-Xms{memory_gb}G"), format!("-Xmx{memory_gb}G")];
+    if memory_gb >= 4 {
+        args.push("-XX:+UseZGC".to_string());
+    }
+    args
+}
+
+/// Lżejsze ustawienia grafiki dla nowej instalacji. Istniejącego `options.txt` nigdy nie ruszamy.
+/// Bez klucza `version` gra przepuszcza plik przez swoje poprawki opcji — żadna nie dotyka tych kluczy.
+const DEFAULT_OPTIONS: &str = "graphicsPreset:\"custom\"\nrenderDistance:10\nsimulationDistance:6\n\
+entityDistanceScaling:0.75\nrenderClouds:\"fast\"\nparticles:1\nmaxFps:120\nenableVsync:true\n";
+
+fn write_default_options(root: &Path) -> Result<()> {
+    let path = root.join("options.txt");
+    if !path.exists() {
+        fs::create_dir_all(root)?;
+        fs::write(&path, DEFAULT_OPTIONS)?;
+    }
+    Ok(())
+}
+
 pub fn launch_game(
     manifest: &Manifest,
     root: &Path,
@@ -627,8 +652,9 @@ pub fn launch_game(
             .replace("${auth_xuid}", "0")
     };
 
-    let mut final_args: Vec<String> = Vec::new();
-    final_args.push(format!("-Xmx{memory_gb}G"));
+    write_default_options(root)?;
+
+    let mut final_args: Vec<String> = memory_jvm_args(memory_gb);
     for a in &raw_jvm_args {
         final_args.push(replace_vars(a));
     }
@@ -745,6 +771,24 @@ pub fn upload_skin(access_token: &str, png_path: &Path, variant: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zgc_only_with_enough_heap() {
+        assert_eq!(memory_jvm_args(3), vec!["-Xms3G", "-Xmx3G"]);
+        assert_eq!(memory_jvm_args(6), vec!["-Xms6G", "-Xmx6G", "-XX:+UseZGC"]);
+    }
+
+    #[test]
+    fn default_options_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!("zakoland-opts-{}", Uuid::new_v4()));
+        write_default_options(&dir).unwrap();
+        let written = fs::read_to_string(dir.join("options.txt")).unwrap();
+        assert!(written.contains("renderDistance:10\n") && written.contains("entityDistanceScaling:0.75\n"));
+        fs::write(dir.join("options.txt"), "renderDistance:26\n").unwrap();
+        write_default_options(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("options.txt")).unwrap(), "renderDistance:26\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_launcher_token_generation() {

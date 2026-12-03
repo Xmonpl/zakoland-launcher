@@ -17,7 +17,7 @@ use zakoland_launcher::version::VERSION;
 
 #[test]
 fn test_version_and_semver() {
-    assert_eq!(VERSION, "0.9.4");
+    assert_eq!(VERSION, "0.9.5");
     assert_eq!(version_tuple("0.8.3").unwrap(), (0, 8, 3));
     assert_eq!(version_tuple("v1.2.3").unwrap(), (1, 2, 3));
     assert!(version_tuple("01.2.3").is_err());
