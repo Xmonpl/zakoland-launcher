@@ -6,12 +6,12 @@ use crate::diagnostics::{
 use crate::discord_presence::spawn_discord_presence;
 use crate::distribution::{Distribution, load_distribution};
 use crate::microsoft::{AccountManager, DeviceCode, MinecraftProfile, begin_device_login, complete_device_login, is_service_unreachable, is_session_expired, wait_for_authorization};
-use crate::minecraft::{RunningGame, install_game, launch_game, upload_skin, validate_skin_bytes};
+use crate::minecraft::{RunningGame, install_game, launch_game};
 use crate::repair::repair_game;
 use crate::screenshots::{ScreenshotEntry, screenshot_files};
 use crate::self_update::{PreparedUpdate, is_packaged_install, prepare_update};
 use crate::system_info::memory_limits;
-use crate::visuals::{build_thumbnails, fetch_account_skin, render_skin};
+use crate::visuals::{build_thumbnails, cached_account_head, fetch_account_head};
 use gpui::prelude::*;
 use gpui::*;
 use std::fs;
@@ -26,8 +26,6 @@ pub const DISCORD: &str = "https://discord.com/invite/BzfeDm7bH7";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavTab {
     Home,
-    Characters,
-    Skin,
     Screenshots,
     Mods,
     Settings,
@@ -37,8 +35,6 @@ impl NavTab {
     pub fn title(self) -> &'static str {
         match self {
             NavTab::Home => "Graj",
-            NavTab::Characters => "Postacie",
-            NavTab::Skin => "Skin",
             NavTab::Screenshots => "Zrzuty ekranu",
             NavTab::Mods => "Mody",
             NavTab::Settings => "Ustawienia",
@@ -48,8 +44,6 @@ impl NavTab {
     pub fn nav_label(self) -> &'static str {
         match self {
             NavTab::Home => "Graj",
-            NavTab::Characters => "Postacie",
-            NavTab::Skin => "Skin",
             NavTab::Screenshots => "Zrzuty",
             NavTab::Mods => "Mody",
             NavTab::Settings => "Ustawienia",
@@ -79,9 +73,8 @@ pub enum UiEvent {
     LoginCancelled,
     PackUpdated(Manifest, usize, bool),
     GameStarted(Manifest, usize, Arc<Mutex<RunningGame>>),
-    SkinUploaded,
     ThumbsReady,
-    AccountSkin(Vec<u8>, bool),
+    AccountHead(PathBuf),
     LauncherUpdateReady(Option<PreparedUpdate>),
     LauncherUpdateStatus(String),
     CustomModsLoaded(Vec<crate::custom_mods::CustomMod>),
@@ -171,13 +164,6 @@ pub struct ZakolandApp {
     pub logs_modal_open: bool,
     pub log_entries: Vec<LogEntry>,
     pub selected_log_idx: usize,
-    // Skin state
-    pub skin_path: Option<PathBuf>,
-    pub skin_info: String,
-    pub skin_variant: String,
-    pub skin_bytes: Option<Vec<u8>>,
-    pub skin_preview: Option<PathBuf>,
-    pub account_front: Option<PathBuf>,
     pub account_face: Option<PathBuf>,
     // Screenshots
     pub screenshots: Vec<ScreenshotEntry>,
@@ -253,6 +239,8 @@ impl ZakolandApp {
                     sha256: "a1b2c3d4".to_string(),
                     description: "Zoom jak w OptiFine.".to_string(),
                     icon_url: Some("https://cdn.modrinth.com/data/w7ThoJFB/e2de67a0bfb9e8aa2347982ab3ec5463f26cca31_96.webp".to_string()),
+                    player_name: "Gracz".to_string(),
+                    ..Default::default()
                 },
                 crate::custom_mods::CustomMod {
                     id: "bobby".to_string(),
@@ -264,6 +252,8 @@ impl ZakolandApp {
                     sha256: "e5f6a7b8".to_string(),
                     description: "Widzisz dalej, niż pozwala serwer.".to_string(),
                     icon_url: Some("https://cdn.modrinth.com/data/M08ruV16/icon.png".to_string()),
+                    player_name: "Gracz".to_string(),
+                    ..Default::default()
                 },
                 crate::custom_mods::CustomMod {
                     id: "dynamic_fps".to_string(),
@@ -275,6 +265,8 @@ impl ZakolandApp {
                     sha256: "12345678".to_string(),
                     description: "Zminimalizowana gra nie obciąża komputera.".to_string(),
                     icon_url: Some("https://cdn.modrinth.com/data/LQ3K71Q1/5056368d0d87c1a9f3efead0cb48ab39a4ea87bf_96.webp".to_string()),
+                    player_name: "Gracz".to_string(),
+                    ..Default::default()
                 },
                 crate::custom_mods::CustomMod {
                     id: "xaeros_minimap_fairplay".to_string(),
@@ -286,6 +278,8 @@ impl ZakolandApp {
                     sha256: "98765432".to_string(),
                     description: "Minimapa bez jaskiń i radaru — wersja dozwolona na serwerze.".to_string(),
                     icon_url: Some("https://cdn.modrinth.com/data/1bokaNcj/354080f65407e49f486fcf9c4580e82c45ae63b8_96.webp".to_string()),
+                    player_name: "Gracz".to_string(),
+                    ..Default::default()
                 },
                 crate::custom_mods::CustomMod {
                     id: "voicechat".to_string(),
@@ -297,6 +291,8 @@ impl ZakolandApp {
                     sha256: "voice123".to_string(),
                     description: "Czat głosowy — słyszysz tych, którzy stoją obok.".to_string(),
                     icon_url: Some("https://cdn.modrinth.com/data/9eGKb6K1/icon.png".to_string()),
+                    player_name: "Gracz".to_string(),
+                    ..Default::default()
                 },
                 crate::custom_mods::CustomMod {
                     id: "sodium".to_string(),
@@ -308,6 +304,8 @@ impl ZakolandApp {
                     sha256: "sod123".to_string(),
                     description: "Więcej FPS, mniej przycięć.".to_string(),
                     icon_url: Some("https://cdn.modrinth.com/data/AANobbMI/icon.png".to_string()),
+                    player_name: "Gracz".to_string(),
+                    ..Default::default()
                 },
             ]
         } else {
@@ -368,12 +366,6 @@ impl ZakolandApp {
             logs_modal_open: false,
             log_entries: Vec::new(),
             selected_log_idx: 0,
-            skin_path: None,
-            skin_info: "Wybierz swój skin".to_string(),
-            skin_variant: "classic".to_string(),
-            skin_bytes: None,
-            skin_preview: None,
-            account_front: None,
             account_face: None,
             screenshots,
             thumbs_busy: false,
@@ -738,21 +730,15 @@ impl ZakolandApp {
                         }
                         self.running_game = Some(game_arc);
                     }
-                    UiEvent::SkinUploaded => {
-                        self.busy = false;
-                        self.progress_val = 0.0;
-                        self.status_text = "Skin zapisany. Zobaczysz go przy kolejnym wejściu do gry.".to_string();
-                        self.notice_text = Some("Skin zapisany na koncie Minecraft.".to_string());
-                    }
                     UiEvent::ThumbsReady => {
                         self.thumbs_busy = false;
                         self.thumbs_gen += 1;
                         rebuild_thumbs = true;
                     }
-                    UiEvent::AccountSkin(bytes, slim) => {
-                        if let Ok(r) = render_skin(&self.base, &bytes, slim) {
-                            self.account_front = Some(r.front);
-                            self.account_face = Some(r.face);
+                    UiEvent::AccountHead(path) => {
+                        // only if that account is still signed in
+                        if self.account.profile.is_some() {
+                            self.account_face = Some(path);
                         }
                     }
                     UiEvent::LauncherUpdateStatus(msg) => {
@@ -1166,113 +1152,21 @@ impl ZakolandApp {
         self.logs_modal_open = true;
     }
 
-    /// Ask for a skin file with the native dialog. It is asynchronous, so the
-    /// window keeps painting while the dialog is open, and it exists on every
-    /// platform (the old AppleScript picker made this a macOS-only feature).
-    pub fn choose_skin(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Wybierz skin".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| {
-                app.apply_skin_file(path);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn apply_skin_file(&mut self, path: PathBuf) {
-        {
-            match fs::read(&path).and_then(|bytes| {
-                validate_skin_bytes(&bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            }) {
-                Ok((w, h)) => {
-                    if let Ok(bytes) = fs::read(&path) {
-                        self.skin_bytes = Some(bytes);
-                        self.refresh_skin_preview();
-                    }
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("skin.png");
-                    self.skin_info = format!("{name} ({w} × {h} px)");
-                    self.skin_path = Some(path);
-                }
-                Err(e) => {
-                    self.notice_text = Some(e.to_string());
-                }
-            }
-        }
-    }
-
-    pub fn start_upload_skin(&mut self) {
-        if self.busy {
-            return;
-        }
-        if self.account.profile.is_none() {
-            self.notice_text = Some("Zaloguj się do swojego konta, aby zmienić skin.".to_string());
-            return;
-        }
-        if self.account.profile.as_ref().is_some_and(|p| p.offline.is_some()) {
-            self.notice_text = Some("Skin Minecrafta zmienia się tylko na koncie premium. Wygląd postaci ustawisz na serwerze.".to_string());
-            return;
-        }
-        let Some(path) = self.skin_path.clone().filter(|p| p.is_file()) else {
-            self.notice_text = Some("Najpierw wybierz plik ze swoim skinem.".to_string());
-            return;
-        };
-        self.busy = true;
-        self.status_text = "Zapisywanie skina…".to_string();
-        let cid = self.services.client_id.clone();
-        let variant = self.skin_variant.clone();
-        let tx = self.tx.clone();
-        let mut acct = self.account.clone();
-        std::thread::spawn(move || {
-            let res = (|| -> anyhow::Result<()> {
-                let prof = acct.refresh(&cid)?;
-                upload_skin(&prof.access_token, &path, &variant)?;
-                Ok(())
-            })();
-            match res {
-                Ok(()) => {
-                    let _ = tx.send(UiEvent::SkinUploaded);
-                }
-                Err(e) => {
-                    let _ = tx.send(UiEvent::JobFailed(e.to_string()));
-                }
-            }
-        });
-    }
-
-    pub fn refresh_skin_preview(&mut self) {
-        if let Some(bytes) = &self.skin_bytes {
-            let slim = self.skin_variant == "slim";
-            self.skin_preview = render_skin(&self.base, bytes, slim).ok().map(|r| r.front);
-        }
-    }
-
-    pub fn set_skin_variant(&mut self, variant: &str) {
-        self.skin_variant = variant.to_string();
-        self.refresh_skin_preview();
-    }
-
+    /// Shows the head saved last time at once, then fetches the current one from mc-heads.net.
     pub fn request_account_skin(&self) {
         let Some(profile) = &self.account.profile else { return };
         let id = profile.id.clone();
+        let base = self.base.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if let Ok((bytes, slim)) = fetch_account_skin(&id) {
-                let _ = tx.send(UiEvent::AccountSkin(bytes, slim));
+            if let Some(path) = cached_account_head(&base, &id) {
+                let _ = tx.send(UiEvent::AccountHead(path));
+            }
+            match fetch_account_head(&base, &id) {
+                Ok(path) => {
+                    let _ = tx.send(UiEvent::AccountHead(path));
+                }
+                Err(e) => eprintln!("Awatar z mc-heads.net: {e:#}"),
             }
         });
     }

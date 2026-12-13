@@ -92,7 +92,7 @@ pub fn latest_release(api_url: &str, current: &str, target_override: Option<&str
     let release: serde_json::Value = match resp {
         Ok(r) => r.into_json()?,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(e) => return Err(anyhow!("{e}")),
+        Err(e) => return Err(crate::shield::explain(e)),
     };
     if release.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
         || release.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -145,7 +145,10 @@ where
     F: FnMut(&str),
 {
     require_https(&release.url)?;
-    let response = crate::net::download_agent().get(&release.url).call()?;
+    let response = crate::net::download_agent()
+        .get(&release.url)
+        .call()
+        .map_err(crate::shield::explain)?;
     if !response.get_url().starts_with("https://") {
         bail!("Aktualizacja wymaga HTTPS.");
     }

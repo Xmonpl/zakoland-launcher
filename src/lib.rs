@@ -15,6 +15,7 @@ pub mod repair;
 pub mod screenshots;
 pub mod secrets;
 pub mod self_update;
+pub mod shield;
 pub mod system_info;
 pub mod ui;
 pub mod version;

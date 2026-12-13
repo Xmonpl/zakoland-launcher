@@ -8,7 +8,7 @@ use crate::core::{PackFile, download_checked};
 use crate::fastio::{self, Algo};
 use crate::net::{api_agent, download_agent};
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomMod {
     pub id: String,
     pub title: String,
@@ -22,6 +22,34 @@ pub struct CustomMod {
     pub description: String,
     #[serde(default)]
     pub icon_url: Option<String>,
+    /// Who submitted the mod.
+    #[serde(default)]
+    pub player_name: String,
+    /// From the jar's fabric.mod.json.
+    #[serde(default)]
+    pub authors: Vec<String>,
+    /// Modrinth page, else the homepage from the jar.
+    #[serde(default)]
+    pub homepage: Option<String>,
+}
+
+impl CustomMod {
+    /// The mod's page, only if it is safe to hand to the system's URL opener ([`safe_link`]).
+    pub fn link(&self) -> Option<String> {
+        self.homepage.as_deref().and_then(safe_link)
+    }
+}
+
+/// An `https://` address made only of characters no shell gives a meaning to. On Windows links open
+/// through `cmd /C start`, where `&`, `|`, `^`, `%` or quotes in a submitted homepage would run commands.
+pub fn safe_link(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() || url.len() > 300 {
+        return None;
+    }
+    url.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-._~:/?#=+@,".contains(c))
+        .then(|| url.to_string())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,6 +106,7 @@ pub fn fetch_custom_mods(api_base: &str) -> Result<Vec<CustomMod>> {
     let resp = api_agent(10)
         .get(&url)
         .call()
+        .map_err(crate::shield::explain)
         .context("Nie udało się pobrać listy custom modów")?;
     let cat: CatalogResponse = resp.into_json()?;
     Ok(cat.mods)
@@ -99,6 +128,7 @@ pub fn fetch_notifications(api_base: &str, access_token: &str) -> Result<(Vec<Cu
         .get(&url)
         .set("Authorization", &bearer(access_token))
         .call()
+        .map_err(crate::shield::explain)
         .context("Nie udało się pobrać powiadomień modów")?;
     let notifs: NotificationResponse = resp.into_json()?;
     Ok((notifs.notifications, notifs.submissions))
@@ -109,16 +139,23 @@ pub fn ack_notifications(api_base: &str, access_token: &str, ids: &[String]) -> 
         return Ok(());
     }
     let url = format!("{api_base}/api/v1/custom-mods/notifications/ack");
-    api_agent(8)
-        .post(&url)
-        .set("Authorization", &bearer(access_token))
-        .send_json(serde_json::json!({ "ids": ids }))
-        .context("Nie udało się potwierdzić powiadomień")?;
+    let agent = api_agent(8);
+    crate::shield::send(|| {
+        agent
+            .post(&url)
+            .set("Authorization", &bearer(access_token))
+            .send_json(serde_json::json!({ "ids": ids }))
+    })
+    .map_err(crate::shield::explain)
+    .context("Nie udało się potwierdzić powiadomień")?;
     Ok(())
 }
 
 /// The API's own message for a rejected request (e.g. "Zaloguj się…"), instead of a bare HTTP status.
 fn api_error(err: ureq::Error, fallback: &str) -> anyhow::Error {
+    if crate::shield::is_blocked(&err) {
+        return crate::shield::explain(err);
+    }
     if let ureq::Error::Status(_, resp) = err {
         if let Ok(body) = resp.into_json::<serde_json::Value>() {
             if let Some(detail) = body.get("detail").and_then(|d| d.as_str()) {
@@ -142,10 +179,8 @@ pub fn submit_custom_mod_link(
         "source_url": source_url,
         "description": description
     });
-    let resp = api_agent(15)
-        .post(&url)
-        .set("Authorization", &bearer(access_token))
-        .send_json(body)
+    let agent = api_agent(15);
+    let resp = crate::shield::send(|| agent.post(&url).set("Authorization", &bearer(access_token)).send_json(&body))
         .map_err(|e| api_error(e, "Błąd podczas wysyłania zgłoszenia moda"))?;
     let json: serde_json::Value = resp.into_json()?;
     let id = json.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -166,12 +201,15 @@ pub fn submit_custom_mod_file(
     let url = format!("{api_base}/api/v1/custom-mods/upload?title={enc_title}&description={enc_desc}&filename={enc_file}");
 
     let file_bytes = fs::read(jar_path).context("Nie udało się odczytać pliku .jar")?;
-    let resp = api_agent(45)
-        .post(&url)
-        .set("Authorization", &bearer(access_token))
-        .set("Content-Type", "application/java-archive")
-        .send_bytes(&file_bytes)
-        .map_err(|e| api_error(e, "Błąd podczas wgrywania pliku moda"))?;
+    let agent = api_agent(45);
+    let resp = crate::shield::send(|| {
+        agent
+            .post(&url)
+            .set("Authorization", &bearer(access_token))
+            .set("Content-Type", "application/java-archive")
+            .send_bytes(&file_bytes)
+    })
+    .map_err(|e| api_error(e, "Błąd podczas wgrywania pliku moda"))?;
     let json: serde_json::Value = resp.into_json()?;
     let id = json.get("id").and_then(|v| v.as_str()).unwrap_or("");
     Ok(id.to_string())

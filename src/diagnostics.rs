@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 pub const LOG_LIMIT: u64 = 64 * 1024;
@@ -242,11 +242,8 @@ pub fn upload_pending(base: &Path, api_url: &str) -> Result<Vec<String>> {
             let _ = fs::remove_file(&path);
             continue;
         };
-        match agent
-            .post(&endpoint)
-            .set("Content-Type", "application/json")
-            .send_string(&serde_json::to_string(&val)?)
-        {
+        let payload = serde_json::to_string(&val)?;
+        match crate::shield::send(|| agent.post(&endpoint).set("Content-Type", "application/json").send_string(&payload)) {
             Ok(response) => {
                 if let Ok(resp_json) = response.into_json::<serde_json::Value>() {
                     if let Some(id) = resp_json.get("id").and_then(|v| v.as_str()) {
@@ -257,11 +254,13 @@ pub fn upload_pending(base: &Path, api_url: &str) -> Result<Vec<String>> {
             }
             // Rate limited: keep the rest queued and try again later, quietly.
             Err(ureq::Error::Status(429, _)) => break,
+            // Stopped by the server's DDoS shield, not rejected by the API: keep it for later.
+            Err(e) if crate::shield::is_blocked(&e) => break,
             // The server rejected this report itself; resending cannot help.
             Err(ureq::Error::Status(code, _)) if (400..500).contains(&code) => {
                 let _ = fs::remove_file(&path);
             }
-            Err(e) => return Err(anyhow!("{e}")),
+            Err(e) => return Err(crate::shield::explain(e)),
         }
     }
     Ok(sent)
@@ -269,11 +268,8 @@ pub fn upload_pending(base: &Path, api_url: &str) -> Result<Vec<String>> {
 
 pub fn server_status_detailed(url: &str) -> Result<ServerStatusInfo> {
     require_https(url)?;
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
-        .build();
-    let response = agent.get(url).call().map_err(|e| anyhow!("{e}"))?;
+    let agent = crate::net::api_agent_with_connect(5, 8);
+    let response = agent.get(url).call().map_err(crate::shield::explain)?;
     let data: serde_json::Value = response.into_json()?;
     let Some(online) = data.get("online").and_then(|v| v.as_bool()) else {
         bail!("Invalid server status");

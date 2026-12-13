@@ -9,11 +9,9 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
 
 /// Klucz HMAC tokenu startowego (serwer sprawdza nim, że gra wystartowała z launchera). Nie ma go w kodzie: wydania
 /// dostają go przy kompilacji ze zmiennej `ZAKOLAND_LAUNCHER_AUTH_SECRET` (w CI — sekret repozytorium). Bez niej
@@ -719,54 +717,10 @@ pub fn launch_game(
     })
 }
 
-pub fn validate_skin_bytes(data: &[u8]) -> Result<(u32, u32)> {
-    if data.len() > 2_000_000 || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        bail!("Skin musi być plikiem PNG do 2 MB.");
-    }
-    if data.len() < 24 {
-        bail!("Skin musi mieć rozmiar 64×64 lub 64×32 piksele.");
-    }
-    let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-    let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-    if !matches!((w, h), (64, 64) | (64, 32)) {
-        bail!("Skin musi mieć rozmiar 64×64 lub 64×32 piksele.");
-    }
-    Ok((w, h))
-}
-
-pub fn upload_skin(access_token: &str, png_path: &Path, variant: &str) -> Result<serde_json::Value> {
-    if !matches!(variant, "classic" | "slim") {
-        bail!("Nieznany model skina.");
-    }
-    let data = fs::read(png_path)?;
-    validate_skin_bytes(&data)?;
-
-    let boundary = Uuid::new_v4().simple().to_string();
-    let mut body = Vec::new();
-    write!(
-        &mut body,
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\n{variant}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"skin.png\"\r\nContent-Type: image/png\r\n\r\n"
-    )?;
-    body.extend_from_slice(&data);
-    write!(&mut body, "\r\n--{boundary}--\r\n")?;
-
-    let resp = crate::net::api_agent(30)
-        .post("https://api.minecraftservices.com/minecraft/profile/skins")
-        .set("Authorization", &format!("Bearer {access_token}"))
-        .set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )
-        .set("Accept", "application/json")
-        .send_bytes(&body)
-        .map_err(|e| anyhow!("Nie udało się wysłać skina: {e}"))?;
-    let val: serde_json::Value = resp.into_json().unwrap_or_else(|_| serde_json::json!({}));
-    Ok(val)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn heap_grows_on_demand_with_default_gc() {

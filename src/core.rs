@@ -279,7 +279,7 @@ pub fn read_limited(url: &str, limit: usize) -> Result<Vec<u8>> {
     let response = crate::net::api_agent(30)
         .get(url)
         .call()
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(crate::shield::explain)?;
     require_https(response.get_url())?;
     let mut buf = Vec::new();
     response
@@ -297,7 +297,7 @@ pub fn download_to_file(url: &str, target: &Path, limit: usize) -> Result<()> {
     let response = crate::net::download_agent()
         .get(url)
         .call()
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(crate::shield::explain)?;
     require_https(response.get_url())?;
     let mut reader = response.into_reader();
     let mut out = File::create(target)?;
@@ -339,7 +339,10 @@ pub fn download_checked(
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let response = agent.get(url).call().map_err(|e| anyhow!("Pobieranie {url}: {e}"))?;
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| anyhow!("Pobieranie {url}: {}", crate::shield::explain(e)))?;
     require_https(response.get_url())?;
     let mut reader = response.into_reader();
     let tmp = part_path(dest);

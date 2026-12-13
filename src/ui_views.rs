@@ -21,12 +21,16 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-/// Herb Zakolandu (SVG wbudowany w program) — renderowany w pełnych kolorach jako obraz.
-fn crest() -> Arc<Image> {
-    static CREST: OnceLock<Arc<Image>> = OnceLock::new();
-    CREST
-        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Svg, include_bytes!("../assets/brand/zakoland-crest.svg").to_vec())))
+/// Logo Zakolandu z press kitu (zakoland.pl/media, PNG 640×583, przezroczyste tło), wbudowane w program.
+fn logo() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    LOGO.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/brand/zakoland-logo.png").to_vec())))
         .clone()
+}
+
+/// Szerokość logo dla danej wysokości (proporcje 640×583).
+fn logo_w(h: f32) -> f32 {
+    h * 640.0 / 583.0
 }
 
 #[cfg(target_os = "macos")]
@@ -38,7 +42,7 @@ const MONO: &str = "monospace";
 
 const TOPBAR_H: f32 = 64.0;
 const TAB_W: f32 = 108.0;
-const TABS: [NavTab; 6] = [NavTab::Home, NavTab::Characters, NavTab::Skin, NavTab::Screenshots, NavTab::Mods, NavTab::Settings];
+const TABS: [NavTab; 4] = [NavTab::Home, NavTab::Screenshots, NavTab::Mods, NavTab::Settings];
 
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_INSET: f32 = 78.0;
@@ -59,8 +63,6 @@ fn drag_area(id: &'static str) -> Stateful<Div> {
 fn nav_icon(t: NavTab) -> Icon {
     match t {
         NavTab::Home => Icon::Home,
-        NavTab::Characters => Icon::Users,
-        NavTab::Skin => Icon::Shirt,
         NavTab::Screenshots => Icon::Images,
         NavTab::Mods => Icon::Wrench,
         NavTab::Settings => Icon::Settings,
@@ -138,7 +140,7 @@ impl ZakolandApp {
                 .h(px(d))
                 .rounded(px(d * 0.26))
                 .flex_shrink_0()
-                .bg(violet_gradient())
+                .bg(linear_gradient(135.0, linear_color_stop(rgb(SUNSET), 0.0), linear_color_stop(rgb(BLOOD), 1.0)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -170,13 +172,13 @@ impl ZakolandApp {
         let slides = self.slides();
         let mut layer = fill().overflow_hidden().bg(linear_gradient(
             160.0,
-            linear_color_stop(rgb(0x1a1230), 0.0),
+            linear_color_stop(rgb(CHOCOLATE), 0.0),
             linear_color_stop(rgb(INK), 1.0),
         ));
 
         if slides.is_empty() {
             layer = layer
-                .child(orb(anim, "bg-orb-a", 720.0, 0x6d44d6, 80, 300.0, -280.0, 90.0, 60.0, 24))
+                .child(orb(anim, "bg-orb-a", 720.0, SUNSET, 80, 300.0, -280.0, 90.0, 60.0, 24))
                 .child(orb(anim, "bg-orb-b", 560.0, GOLD, 30, 760.0, 380.0, 70.0, 80.0, 30));
         } else {
             let cur = self.hero_slide.min(slides.len() - 1);
@@ -212,7 +214,7 @@ impl ZakolandApp {
                 linear_color_stop(alpha(INK, 0x00), 0.18),
             )));
 
-        // Inner pages sit on a much darker, violet-tinted veil.
+        // Inner pages sit on a much darker, warm (chocolate) veil.
         let home = self.tab == NavTab::Home;
         let was_home = self.prev_tab == NavTab::Home;
         let (from, to) = match (was_home, home) {
@@ -223,7 +225,7 @@ impl ZakolandApp {
         };
         let veil = fill().bg(linear_gradient(
             170.0,
-            linear_color_stop(alpha(0x120c22, 0xe6), 0.0),
+            linear_color_stop(alpha(0x1c0c04, 0xe6), 0.0),
             linear_color_stop(alpha(INK, 0xf6), 0.7),
         ));
         layer = layer.child(once(anim, veil, ElementId::NamedInteger("veil".into(), self.nav_gen), 520, move |el, t| {
@@ -231,7 +233,7 @@ impl ZakolandApp {
         }));
         if !home {
             layer = layer
-                .child(orb(anim, "page-orb-a", 640.0, VIOLET, 46, -160.0, -220.0, 60.0, 40.0, 26))
+                .child(orb(anim, "page-orb-a", 640.0, BLOOD, 46, -160.0, -220.0, 60.0, 40.0, 26))
                 .child(orb(anim, "page-orb-b", 520.0, GOLD, 18, 820.0, 420.0, 70.0, 50.0, 32));
         }
         layer
@@ -247,7 +249,7 @@ impl ZakolandApp {
             .flex_row()
             .items_center()
             .gap_3()
-            .child(img(crest()).w(px(34.0)).h(px(37.0)).object_fit(ObjectFit::Contain))
+            .child(img(logo()).w(px(logo_w(40.0))).h(px(40.0)).object_fit(ObjectFit::Contain))
             .child(
                 div()
                     .flex()
@@ -490,7 +492,7 @@ impl ZakolandApp {
                     .h(px(84.0))
                     .rounded(px(14.0))
                     .mb_1()
-                    .children(self.scene(Scene::Dusk).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover)))
+                    .children(self.scene(Scene::Sunset).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover)))
                     .child(fill().bg(linear_gradient(90.0, linear_color_stop(alpha(INK, 0xe0), 0.0), linear_color_stop(alpha(INK, 0x40), 1.0))))
                     .child(
                         fill()
@@ -509,10 +511,6 @@ impl ZakolandApp {
                             ),
                     ),
             )
-            .child(row("menu-skin", Icon::Shirt, "Zmień skin", TEXT).on_click(cx.listener(|app, _, _, cx| {
-                app.set_tab(NavTab::Skin);
-                cx.notify();
-            })))
             .child(row("menu-settings", Icon::Settings, "Ustawienia", TEXT).on_click(cx.listener(|app, _, _, cx| {
                 app.set_tab(NavTab::Settings);
                 cx.notify();
@@ -523,7 +521,6 @@ impl ZakolandApp {
                 app.account.logout(&cid);
                 app.session_deferred = false;
                 app.account_face = None;
-                app.account_front = None;
                 app.account_menu_open = false;
                 app.status_text = "Wylogowano.".to_string();
                 cx.notify();
@@ -970,11 +967,12 @@ impl ZakolandApp {
                         .top_0()
                         .left_0()
                         .size_full()
+                        .rounded(px(17.0)) // GPUI clips only to the rectangle: round the picture itself
                         .object_fit(ObjectFit::Cover)
                         .opacity(0.55)
                         .group_hover(group.clone(), |s| s.opacity(0.8)),
                 )
-                .child(fill().bg(linear_gradient(
+                .child(fill().rounded(px(17.0)).bg(linear_gradient(
                     0.0,
                     linear_color_stop(alpha(0x0b0914, 0x30), 0.0),
                     linear_color_stop(alpha(0x0b0914, 0xf2), 0.62),
@@ -1012,7 +1010,7 @@ impl ZakolandApp {
             .map(|m| m.changelog.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Przed każdym startem sprawdzamy pliki i dociągamy, czego brakuje.".to_string());
-        self.news_card("card-pack", self.scene(Scene::Dusk), alpha(GOLD, 0x90))
+        self.news_card("card-pack", self.scene(Scene::Sunset), alpha(GOLD, 0x90))
             .flex_1()
             .child(self.card_body(Icon::Sparkles, format!("PACZKA · {ver}"), title, body))
             .child(
@@ -1047,7 +1045,7 @@ impl ZakolandApp {
 
     fn card_gallery(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let count = self.screenshots.len();
-        let image = self.screenshots.first().and_then(|e| self.thumb_for(e)).or_else(|| self.scene(Scene::Meadow));
+        let image = self.screenshots.first().and_then(|e| self.thumb_for(e)).or_else(|| self.scene(Scene::Ranch));
         let body = if count == 0 { "Pusto. Zrzut robisz w grze klawiszem F2.".to_string() } else { format!("Masz {count} zrzutów. Kliknij, żeby obejrzeć.") };
         self.news_card("card-gallery", image, alpha(GOLD, 0x90))
             .flex_1()
@@ -1186,344 +1184,9 @@ impl ZakolandApp {
             )
     }
 
-    // ----------------------------------------------------------- characters
-
-    fn view_characters(&self) -> Div {
-        let anim = self.anim_on();
-        let g = self.nav_gen;
-        let scenes = [Scene::Dusk, Scene::Aurora, Scene::Meadow];
-        let mut row = div().flex().flex_row().gap_5();
-        for (k, scene) in scenes.into_iter().enumerate() {
-            let idx = k as u64 + 1;
-            let group: SharedString = format!("char-{idx}").into();
-            let block = |w: f32, h: f32, a: u8| div().w(px(w)).h(px(h)).rounded(px(3.0)).bg(alpha(0x0c0a14, a)).border_1().border_color(alpha(GOLD, 0x40));
-            let figure = div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(3.0))
-                .child(block(44.0, 44.0, 0xe0))
-                .child(div().flex().flex_row().gap(px(3.0)).child(block(16.0, 56.0, 0xc8)).child(block(44.0, 56.0, 0xe0)).child(block(16.0, 56.0, 0xc8)))
-                .child(div().flex().flex_row().gap(px(3.0)).child(block(20.0, 56.0, 0xc8)).child(block(20.0, 56.0, 0xc8)));
-            let figure = looping(anim, figure, ElementId::NamedInteger("char-bob".into(), idx), 3000 + idx * 400, pulsating_between(0.0, 1.0), 0.5, |el, v| {
-                el.mt(px(-6.0 + 12.0 * v))
-            });
-            let shadow = looping(
-                anim,
-                div().h(px(10.0)).w(px(110.0)).rounded_full().bg(alpha(0x000000, 0x80)),
-                ElementId::NamedInteger("char-shadow".into(), idx),
-                3000 + idx * 400,
-                pulsating_between(0.0, 1.0),
-                0.5,
-                |el, v| el.w(px(120.0 - 24.0 * v)).opacity(0.9 - 0.4 * v),
-            );
-            let card = div()
-                .id(ElementId::NamedInteger("char-card".into(), idx))
-                .group(group.clone())
-                .relative()
-                .overflow_hidden()
-                .flex_1()
-                .h(px(440.0))
-                .rounded(px(24.0))
-                .bg(glass())
-                .border_1()
-                .border_color(alpha(0xffffff, 0x14))
-                .shadow(drop_shadow())
-                .hover(|s| s.border_color(alpha(GOLD, 0x90)).top(px(-6.0)))
-                .children(self.scene(scene).map(|p| {
-                    img(p)
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w_full()
-                        .h(px(300.0))
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(0.65)
-                        .group_hover(group.clone(), |s| s.opacity(0.95))
-                }))
-                .child(fill().bg(linear_gradient(180.0, linear_color_stop(alpha(INK, 0x00), 0.25), linear_color_stop(alpha(0x0d0b16, 0xff), 0.7))))
-                .child(
-                    fill()
-                        .p_5()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_between()
-                        .child(div().w_full().flex().flex_row().justify_between().child(pill(format!("SLOT 0{idx}"))).child(icon_pill(Icon::Lock, "Wkrótce", GOLD)))
-                        .child(div().flex().flex_col().items_center().gap_2().child(figure).child(shadow))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(format!("Postać 0{idx}")))
-                                .child(div().text_xs().text_color(rgb(MUTED)).child("Pusty slot"))
-                                .child(
-                                    div()
-                                        .mt_3()
-                                        .w_full()
-                                        .h(px(38.0))
-                                        .rounded(px(11.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap_2()
-                                        .bg(alpha(0xffffff, 0x08))
-                                        .border_1()
-                                        .border_color(alpha(0xffffff, 0x14))
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(DIM))
-                                        .child(icon(Icon::Lock, 13.0, rgb(DIM)))
-                                        .child("Stwórz postać"),
-                                ),
-                        ),
-                );
-            row = row.child(reveal(anim, div().flex_1().child(card), g, 1 + idx));
-        }
-        let info = panel()
-            .px_5()
-            .py_4()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .child(icon(Icon::Sparkles, 18.0, rgb(GOLD)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("Tworzenie postaci będzie w następnej wersji"))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Ustawisz tu imię, historię, wygląd i frakcję postaci.")),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(page_header(anim, g, "POSTACIE", "Twoje postacie", "Do trzech postaci na jednym koncie."))
-            .child(row)
-            .child(reveal(anim, info, g, 5))
-    }
-
-    // ----------------------------------------------------------------- skin
-
-    fn view_skin(&self, cx: &mut Context<Self>) -> Div {
-        let anim = self.anim_on();
-        let g = self.nav_gen;
-        let is_classic = self.skin_variant == "classic";
-
-        let preview = self.skin_preview.clone().or_else(|| self.account_front.clone());
-        let caption = if self.skin_preview.is_some() {
-            "Podgląd wybranego pliku"
-        } else if self.account_front.is_some() {
-            "Twój obecny skin"
-        } else {
-            "Brak podglądu"
-        };
-
-        let figure: AnyElement = match preview {
-            Some(path) => looping(
-                anim,
-                div().child(img(path).w(px(160.0)).h(px(320.0))),
-                "skin-bob",
-                3400,
-                pulsating_between(0.0, 1.0),
-                0.5,
-                |el, v| el.mt(px(-10.0 + 20.0 * v)),
-            ),
-            None => div()
-                .w(px(160.0))
-                .h(px(320.0))
-                .rounded(px(18.0))
-                .border_1()
-                .border_dashed()
-                .border_color(alpha(0xffffff, 0x30))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .px_4()
-                .child(icon(Icon::Shirt, 30.0, rgb(DIM)))
-                .child(div().text_xs().text_color(rgb(MUTED)).child("Wybierz plik PNG, żeby zobaczyć podgląd."))
-                .into_any_element(),
-        };
-        let pedestal_glow = looping(
-            anim,
-            glow(260.0, GOLD, 90).absolute().left(px(60.0)).bottom(px(-60.0)),
-            "pedestal-glow",
-            3400,
-            pulsating_between(0.0, 1.0),
-            0.5,
-            |el, v| el.opacity(0.5 + 0.5 * v),
-        );
-        let ring = looping(
-            anim,
-            div().h(px(18.0)).w(px(200.0)).rounded_full().border_2().border_color(alpha(GOLD, 0x90)).bg(alpha(0x000000, 0x50)),
-            "pedestal-ring",
-            3400,
-            pulsating_between(0.0, 1.0),
-            0.5,
-            |el, v| el.w(px(210.0 - 30.0 * v)),
-        );
-
-        let stage = div()
-            .relative()
-            .overflow_hidden()
-            .w(px(380.0))
-            .h(px(540.0))
-            .flex_shrink_0()
-            .rounded(px(28.0))
-            .bg(linear_gradient(180.0, linear_color_stop(rgb(0x1d1640), 0.0), linear_color_stop(rgb(0x0b0914), 1.0)))
-            .border_1()
-            .border_color(alpha(0xffffff, 0x18))
-            .shadow(drop_shadow())
-            .children(self.scene(Scene::Aurora).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover).opacity(0.7)))
-            .child(fill().bg(linear_gradient(180.0, linear_color_stop(alpha(INK, 0x00), 0.3), linear_color_stop(alpha(INK, 0xf0), 1.0))))
-            .child(pedestal_glow)
-            .child(fireflies(anim, 10, 380.0, 540.0, GOLD))
-            .child(
-                fill()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_between()
-                    .py_6()
-                    .child(icon_pill(Icon::Camera, caption, GOLD))
-                    .child(div().flex().flex_col().items_center().gap_3().child(figure).child(ring))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(if is_classic { "Model: Klasyczny (Steve)" } else { "Model: Smukły (Alex)" })),
-            );
-
-        let step = |n: u32, title: &'static str, desc: &'static str, done: bool| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(if done { gold_gradient() } else { solid(alpha(0xffffff, 0x10)) })
-                        .border_1()
-                        .border_color(if done { alpha(GOLD, 0xff) } else { alpha(0xffffff, 0x24) })
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if done { rgb(0x2a1a08) } else { rgb(TEXT) })
-                        .child(if done { icon(Icon::Check, 15.0, rgb(0x2a1a08)).into_any_element() } else { n.to_string().into_any_element() }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_base().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(title))
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(desc)),
-                )
-        };
-
-        let has_file = self.skin_path.is_some();
-        let dropzone = div()
-            .id("btn-choose-skin")
-            .cursor_pointer()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .p_4()
-            .rounded(px(16.0))
-            .border_1()
-            .border_dashed()
-            .border_color(if has_file { alpha(GOLD, 0x90) } else { alpha(0xffffff, 0x30) })
-            .bg(if has_file { alpha(GOLD, 0x10) } else { alpha(0xffffff, 0x06) })
-            .hover(|s| s.border_color(rgb(GOLD)).bg(alpha(GOLD, 0x14)))
-            .active(|s| s.opacity(0.8))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.choose_skin(cx);
-            }))
-            .child(
-                div()
-                    .w(px(48.0))
-                    .h(px(48.0))
-                    .rounded(px(14.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(alpha(GOLD, 0x20))
-                    .child(icon(if has_file { Icon::FileText } else { Icon::Upload }, 22.0, rgb(GOLD))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(self.skin_info.clone()))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("PNG 64 × 64 albo 64 × 32 px, do 2 MB")),
-            );
-
-        let controls = card()
-            .flex_1()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(step(1, "Wybierz plik", "Plik PNG ze skinem.", has_file))
-            .child(dropzone)
-            .child(div().h(px(1.0)).bg(alpha(0xffffff, 0x0f)))
-            .child(step(2, "Wybierz model", "Grube albo cienkie ręce.", has_file))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(chip("btn-variant-classic", "Klasyczny (Steve)", is_classic).on_click(cx.listener(|app, _, _, cx| {
-                        app.set_skin_variant("classic");
-                        cx.notify();
-                    })))
-                    .child(chip("btn-variant-slim", "Smukły (Alex)", !is_classic).on_click(cx.listener(|app, _, _, cx| {
-                        app.set_skin_variant("slim");
-                        cx.notify();
-                    }))),
-            )
-            .child(div().h(px(1.0)).bg(alpha(0xffffff, 0x0f)))
-            .child(step(3, "Zapisz na koncie", "Nowy skin będzie widać po ponownym wejściu na serwer.", false))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(primary_button("btn-save-skin", Some(Icon::Upload), "Zapisz skin").on_click(cx.listener(|app, _, _, cx| {
-                        app.start_upload_skin();
-                        cx.notify();
-                    })))
-                    .child(div().text_xs().text_color(rgb(DIM)).child("Zmienia skin na koncie Minecraft.")),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(page_header(anim, g, "SKIN", "Zmień skin", "Wgraj nowy skin na swoje konto Minecraft."))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_5()
-                    .child(reveal_x(anim, stage, g, 1, -30.0))
-                    .child(reveal(anim, div().flex_1().flex().child(controls), g, 2)),
-            )
-    }
-
     // ---------------------------------------------------------- screenshots
 
-    fn view_screenshots(&self, cx: &mut Context<Self>) -> Div {
+    fn view_screenshots(&self, page_w: f32, cx: &mut Context<Self>) -> Div {
         let anim = self.anim_on();
         let g = self.nav_gen;
         let count = self.screenshots.len();
@@ -1581,7 +1244,7 @@ impl ZakolandApp {
                     .relative()
                     .overflow_hidden()
                     .h(px(380.0))
-                    .children(self.scene(Scene::Meadow).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover).opacity(0.3)))
+                    .children(self.scene(Scene::Ranch).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover).opacity(0.3)))
                     .child(fill().bg(alpha(INK, 0x90)))
                     .child(
                         fill()
@@ -1609,17 +1272,27 @@ impl ZakolandApp {
                 2,
             )
         } else {
-            let tile_h = 176.0;
+            // The newest shot spans two of the three columns, the next two stack beside it.
+            //
+            // GPUI clips children only to the rectangle and rounds an image's *fitted* bounds, so a
+            // picture cropped by its tile (`Cover`) shows square corners. Every thumbnail is therefore
+            // 16:9 and so is every tile, with heights set from the page width (grid rows with
+            // `aspect_ratio` items come out far too tall). `Fill` then puts the picture exactly on the
+            // tile and its corners are rounded like the tile (18 px minus the 1 px border).
             let gap = 16.0;
-            let mut grid = div().w_full().grid().grid_cols(3).gap_4();
+            let col_w = (page_w - 2.0 * gap) / 3.0;
+            let small_h = col_w / crate::visuals::THUMB_RATIO;
+            let big_h = (2.0 * col_w + gap) / crate::visuals::THUMB_RATIO;
+            let mut tiles: Vec<Stateful<Div>> = Vec::new();
             for (i, item) in self.screenshots.iter().take(60).enumerate() {
                 let featured = i == 0;
                 let group: SharedString = format!("shot-{i}").into();
+                let radius = px(17.0);
                 let inner: AnyElement = match self.thumb_for(item) {
-                    Some(path) => img(path).absolute().size_full().object_fit(ObjectFit::Cover).into_any_element(),
+                    Some(path) => img(path).absolute().size_full().rounded(radius).object_fit(ObjectFit::Fill).into_any_element(),
                     None => looping(
                         anim,
-                        fill().bg(alpha(0xffffff, 0x14)),
+                        fill().rounded(radius).bg(alpha(0xffffff, 0x14)),
                         ElementId::NamedInteger("shot-skel".into(), i as u64),
                         1400,
                         pulsating_between(0.3, 1.0),
@@ -1632,7 +1305,8 @@ impl ZakolandApp {
                     .group(group.clone())
                     .relative()
                     .overflow_hidden()
-                    .h(px(if featured { tile_h * 2.0 + gap } else { tile_h }))
+                    .w_full()
+                    .h(px(if featured { big_h } else { small_h }))
                     .rounded(px(18.0))
                     .cursor_pointer()
                     .border_1()
@@ -1646,7 +1320,7 @@ impl ZakolandApp {
                         cx.notify();
                     }))
                     .child(inner)
-                    .child(fill().bg(linear_gradient(0.0, linear_color_stop(alpha(0x08060f, 0x00), 0.5), linear_color_stop(alpha(0x08060f, 0xd8), 1.0))))
+                    .child(fill().rounded(radius).bg(linear_gradient(0.0, linear_color_stop(alpha(0x08060f, 0x00), 0.5), linear_color_stop(alpha(0x08060f, 0xd8), 1.0))))
                     .child(
                         fill()
                             .flex()
@@ -1679,10 +1353,21 @@ impl ZakolandApp {
                             .child(div().text_size(px(11.0)).text_color(rgb(0xcfc8e6)).child(format!("{} · {}", item.resolution_label(), item.size_kb_label()))),
                     );
                 if featured {
-                    tile = tile.col_span(2).row_span(2).child(div().absolute().top(px(14.0)).left(px(14.0)).child(icon_pill(Icon::Sparkles, "Najnowsze", GOLD)));
+                    tile = tile.child(div().absolute().top(px(14.0)).left(px(14.0)).child(icon_pill(Icon::Sparkles, "Najnowsze", GOLD)));
                 }
-                grid = grid.child(tile);
+                tiles.push(tile);
             }
+            let mut grid = div().w_full().grid().grid_cols(3).gap(px(gap));
+            let mut rest = tiles.into_iter();
+            if let Some(first) = rest.next() {
+                grid = grid.child(first.col_span(2));
+                // The two small tiles beside it end level with it: big_h - 2 · small_h apart.
+                let side: Vec<Stateful<Div>> = rest.by_ref().take(2).collect();
+                if !side.is_empty() {
+                    grid = grid.child(div().flex().flex_col().gap(px(big_h - 2.0 * small_h)).children(side));
+                }
+            }
+            grid = grid.children(rest);
             reveal(anim, grid, g, 2)
         };
 
@@ -1974,7 +1659,7 @@ impl ZakolandApp {
             .relative()
             .overflow_hidden()
             .h(px(150.0))
-            .children(self.scene(Scene::Dusk).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover).opacity(0.6)))
+            .children(self.scene(Scene::Sunset).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover).opacity(0.6)))
             .child(fill().bg(linear_gradient(90.0, linear_color_stop(alpha(INK, 0xf0), 0.0), linear_color_stop(alpha(INK, 0x30), 1.0))))
             .child(
                 fill()
@@ -1989,7 +1674,7 @@ impl ZakolandApp {
                             .flex_row()
                             .items_center()
                             .gap_4()
-                            .child(img(crest()).w(px(56.0)).h(px(62.0)).object_fit(ObjectFit::Contain))
+                            .child(img(logo()).w(px(logo_w(62.0))).h(px(62.0)).object_fit(ObjectFit::Contain))
                             .child(
                                 div()
                                     .flex()
@@ -2210,90 +1895,115 @@ impl ZakolandApp {
                 let is_enabled = enabled_ids.contains(&mod_id);
                 let toggle_id = format!("btn-mod-toggle-{}", m.id);
                 let sw_id = format!("sw-mod-{}", m.id);
-                let title = m.title.clone();
-                let file_name = m.file_name.clone();
-                let desc = m.description.clone();
-                let version = m.version.clone();
 
-                let maybe_icon_path = self.mod_icons.get(&m.id).cloned();
-                let icon_el = if let Some(path) = maybe_icon_path {
-                    div()
-                        .w(px(56.0))
-                        .h(px(56.0))
-                        .rounded(px(14.0))
-                        .bg(alpha(0x000000, 0x50))
-                        .border_1()
-                        .border_color(if is_enabled { alpha(GREEN, 0x70) } else { alpha(ROSE, 0x45) })
-                        .overflow_hidden()
-                        .flex_shrink_0()
-                        .child(img(path).size_full().object_fit(ObjectFit::Cover))
-                } else {
-                    div()
-                        .w(px(56.0))
-                        .h(px(56.0))
-                        .rounded(px(14.0))
-                        .bg(alpha(if is_enabled { GREEN } else { ROSE }, 0x12))
-                        .border_1()
-                        .border_color(if is_enabled { alpha(GREEN, 0x50) } else { alpha(ROSE, 0x30) })
+                let icon_box = div()
+                    .w(px(52.0))
+                    .h(px(52.0))
+                    .flex_shrink_0()
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(alpha(0x000000, 0x40))
+                    .border_1()
+                    .border_color(if is_enabled { alpha(GOLD, 0x70) } else { alpha(0xffffff, 0x14) });
+                let icon_el = match self.mod_icons.get(&m.id) {
+                    // `Contain` keeps the image inside the box, so its rounded corners stay visible.
+                    Some(path) => icon_box.child(img(path.clone()).size_full().rounded(px(11.0)).object_fit(ObjectFit::Contain)),
+                    None => icon_box
                         .flex()
                         .items_center()
                         .justify_center()
-                        .flex_shrink_0()
-                        .child(icon(Icon::Sparkles, 24.0, if is_enabled { rgb(GREEN) } else { rgb(MUTED) }))
+                        .child(icon(Icon::Wrench, 22.0, rgb(if is_enabled { GOLD } else { DIM }))),
                 };
 
-                let card_bg = if is_enabled {
-                    linear_gradient(
-                        140.0,
-                        linear_color_stop(alpha(0x133822, 0x95), 0.0),
-                        linear_color_stop(alpha(0x0e1d16, 0xcc), 1.0),
-                    )
+                let mut meta: Vec<String> = Vec::new();
+                if !m.version.is_empty() {
+                    meta.push(format!("v{}", m.version));
+                }
+                if !m.authors.is_empty() {
+                    meta.push(m.authors.join(", "));
+                }
+                let heading = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_base().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).truncate().child(m.title.clone()))
+                    .when(!meta.is_empty(), |d| d.child(div().text_xs().text_color(rgb(MUTED)).truncate().child(meta.join(" · "))));
+
+                let description = m.description.trim();
+                let desc_el = if description.is_empty() {
+                    div().text_sm().italic().text_color(rgb(DIM)).child("Brak opisu.")
                 } else {
-                    linear_gradient(
-                        140.0,
-                        linear_color_stop(alpha(0x36151a, 0x80), 0.0),
-                        linear_color_stop(alpha(0x181016, 0xc4), 1.0),
-                    )
+                    div()
+                        .text_sm()
+                        .line_height(px(20.0))
+                        .line_clamp(3)
+                        .text_color(rgb(if is_enabled { 0xeee6d8 } else { MUTED }))
+                        .child(description.to_string())
                 };
 
-                let card_hover_bg = if is_enabled {
-                    linear_gradient(
-                        140.0,
-                        linear_color_stop(alpha(0x1a4a2e, 0xb0), 0.0),
-                        linear_color_stop(alpha(0x12261d, 0xdb), 1.0),
-                    )
-                } else {
-                    linear_gradient(
-                        140.0,
-                        linear_color_stop(alpha(0x441920, 0x95), 0.0),
-                        linear_color_stop(alpha(0x1e131b, 0xd0), 1.0),
-                    )
-                };
-
-                let card_border = if is_enabled {
-                    alpha(GREEN, 0x45)
-                } else {
-                    alpha(ROSE, 0x2e)
-                };
-
-                let card_hover_border = if is_enabled {
-                    alpha(GREEN, 0x95)
-                } else {
-                    alpha(ROSE, 0x75)
-                };
+                let submitted = if m.player_name.is_empty() { "Dodany przez administrację".to_string() } else { format!("Zgłosił: {}", m.player_name) };
+                let mut footer = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(alpha(0xffffff, 0x0c))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(icon(Icon::User, 12.0, rgb(DIM)))
+                            .child(div().truncate().child(submitted)),
+                    );
+                if let Some(link) = m.link() {
+                    let label = if link.starts_with("https://modrinth.com/") { "Modrinth" } else { "Strona moda" };
+                    footer = footer.child(
+                        div()
+                            .id(SharedString::from(format!("mod-link-{}", m.id)))
+                            .flex()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .h(px(24.0))
+                            .rounded(px(7.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.text_color(rgb(GOLD)).bg(alpha(0xffffff, 0x0a)))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation(); // the card itself toggles the mod
+                                open_url(&link);
+                            }))
+                            .child(icon(Icon::External, 12.0, rgb(MUTED)))
+                            .child(label),
+                    );
+                }
 
                 let card_el = div()
                     .id(SharedString::from(toggle_id))
                     .cursor_pointer()
                     .p_5()
                     .rounded(px(18.0))
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(card_border)
-                    .hover(move |s| {
-                        s.border_color(card_hover_border)
-                            .bg(card_hover_bg)
+                    .bg(if is_enabled {
+                        linear_gradient(150.0, linear_color_stop(alpha(GOLD, 0x18), 0.0), linear_color_stop(alpha(INK, 0xb0), 1.0))
+                    } else {
+                        glass()
                     })
+                    .border_1()
+                    .border_color(if is_enabled { alpha(GOLD, 0x66) } else { alpha(0xffffff, 0x12) })
+                    .hover(move |s| s.border_color(if is_enabled { alpha(GOLD, 0xb0) } else { alpha(0xffffff, 0x30) }))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -2308,64 +2018,15 @@ impl ZakolandApp {
                         div()
                             .flex()
                             .flex_row()
-                            .items_start()
-                            .justify_between()
+                            .items_center()
                             .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(icon_el)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_base()
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(rgb(if is_enabled { TEXT } else { 0xe0dcfa }))
-                                                            .child(title),
-                                                    )
-                                                    .when(!version.is_empty(), |d| d.child(pill(format!("v{}", version)))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(MUTED))
-                                                    .child(format!("Plik: {file_name}")),
-                                            ),
-                                    ),
-                            )
+                            .child(icon_el)
+                            .child(heading)
                             .child(switch(anim, Box::leak(sw_id.into_boxed_str()), is_enabled)),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .line_height(px(19.0))
-                            .text_color(rgb(if is_enabled { 0xe8e4fc } else { 0xaaa5c5 }))
-                            .child(desc),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(icon_pill(Icon::Check, "Zweryfikowany", GREEN))
-                            .child(pill(m.mod_id.clone()))
-                            .when(is_enabled, |d| d.child(icon_pill(Icon::Sliders, "Aktywny", GREEN)))
-                            .when(!is_enabled, |d| d.child(icon_pill(Icon::Close, "Wyłączony", ROSE))),
-                    );
+                    // three lines high either way, so neighbouring cards line up
+                    .child(div().h(px(60.0)).child(desc_el))
+                    .child(footer);
 
                 grid = grid.child(card_el);
             }
@@ -2582,7 +2243,7 @@ impl ZakolandApp {
             .h_full()
             .flex_shrink_0()
             .bg(violet_gradient())
-            .children(self.scene(Scene::Dusk).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover)))
+            .children(self.scene(Scene::Sunset).map(|p| img(p).absolute().size_full().object_fit(ObjectFit::Cover)))
             .child(fill().bg(linear_gradient(0.0, linear_color_stop(alpha(INK, 0x00), 0.3), linear_color_stop(alpha(INK, 0xe0), 1.0))))
             .child(fireflies(anim, 8, 260.0, 440.0, GOLD))
             .child(
@@ -2841,7 +2502,7 @@ impl ZakolandApp {
 
         let image = once(
             anim,
-            div().size_full().overflow_hidden().rounded(px(18.0)).shadow(drop_shadow()).child(img(path).size_full().object_fit(ObjectFit::Contain)),
+            div().size_full().overflow_hidden().rounded(px(18.0)).shadow(drop_shadow()).child(img(path).size_full().rounded(px(18.0)).object_fit(ObjectFit::Contain)),
             ElementId::NamedInteger("lightbox-img".into(), idx as u64),
             360,
             |el, t| el.opacity(ease_out_cubic(t)),
@@ -2853,15 +2514,16 @@ impl ZakolandApp {
         for (i, e) in self.screenshots.iter().enumerate().skip(start).take(9) {
             let active = i == idx;
             let inner: AnyElement = match self.thumb_for(e) {
-                Some(t) => img(t).size_full().object_fit(ObjectFit::Cover).into_any_element(),
-                None => div().size_full().bg(alpha(0xffffff, 0x10)).into_any_element(),
+                Some(t) => img(t).size_full().rounded(px(7.0)).object_fit(ObjectFit::Fill).into_any_element(),
+                None => div().size_full().rounded(px(7.0)).bg(alpha(0xffffff, 0x10)).into_any_element(),
             };
             strip = strip.child(
                 div()
                     .id(ElementId::NamedInteger("film".into(), i as u64))
                     .cursor_pointer()
                     .overflow_hidden()
-                    .w(px(84.0))
+                    // thumbnails are 16:9, so they fill the box exactly and the corners stay round
+                    .w(px(52.0 * crate::visuals::THUMB_RATIO))
                     .h(px(52.0))
                     .rounded(px(9.0))
                     .border_2()
@@ -3000,7 +2662,7 @@ impl ZakolandApp {
     }
 
     fn view_splash(&self) -> AnyElement {
-        let logo = img(crest()).flex_shrink_0().w(px(96.0)).h(px(106.0)).object_fit(ObjectFit::Contain);
+        let splash_logo = img(logo()).flex_shrink_0().w(px(logo_w(150.0))).h(px(150.0)).object_fit(ObjectFit::Contain);
         let bar_track = div()
             .relative()
             .overflow_hidden()
@@ -3029,20 +2691,13 @@ impl ZakolandApp {
             .items_center()
             .justify_center()
             .gap_5()
-            .child(glow(520.0, VIOLET, 70).absolute().left(relative(0.5)).top(relative(0.5)).ml(px(-260.0)).mt(px(-300.0)))
-            .child(logo.with_animation("splash-logo", Animation::new(std::time::Duration::from_millis(900)), |el, t| {
+            .child(glow(520.0, SUNSET, 70).absolute().left(relative(0.5)).top(relative(0.5)).ml(px(-260.0)).mt(px(-300.0)))
+            .child(splash_logo.with_animation("splash-logo", Animation::new(std::time::Duration::from_millis(900)), |el, t| {
                 let e = ease_out_back(t);
-                el.opacity(t).w(px(96.0 * e)).h(px(106.0 * e))
+                el.opacity(t).w(px(logo_w(150.0) * e)).h(px(150.0 * e))
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .child(div().text_size(px(30.0)).font_weight(FontWeight::BLACK).text_color(rgb(TEXT)).child("ZAKOLAND"))
-                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(GOLD)).child("MINECRAFT ROLEPLAY · SEZON 1")),
-            )
+            // Napis „ZAKOLAND RP” jest już na logo.
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(GOLD)).child("DZIKI ZACHÓD · MINECRAFT ROLEPLAY · SEZON 1"))
             .child(bar_track);
         splash
             .with_animation("splash", Animation::new(std::time::Duration::from_millis(2000)), |el, t| {
@@ -3084,9 +2739,8 @@ impl Render for ZakolandApp {
             NavTab::Home => self.view_home(cx).into_any_element(),
             other => {
                 let inner = match other {
-                    NavTab::Characters => self.view_characters(),
-                    NavTab::Skin => self.view_skin(cx),
-                    NavTab::Screenshots => self.view_screenshots(cx),
+                    // the page's width: window minus the 44 px side padding, at most 1240 px
+                    NavTab::Screenshots => self.view_screenshots((f32::from(window.viewport_size().width) - 88.0).clamp(300.0, 1240.0), cx),
                     NavTab::Mods => self.view_custom_mods(cx),
                     _ => self.view_settings(cx),
                 };

@@ -36,6 +36,7 @@ fn test_sync_and_enforce_mods_isolation() {
         sha256: "zzz".to_string(),
         description: "Zoom for camera".to_string(),
         icon_url: None,
+        ..Default::default()
     }];
 
     let enabled_mod_ids: Vec<String> = Vec::new();
@@ -69,6 +70,7 @@ fn custom(file_name: &str, url: &str, sha256: &str) -> CustomMod {
         sha256: sha256.to_string(),
         description: String::new(),
         icon_url: None,
+        ..Default::default()
     }
 }
 
@@ -159,4 +161,16 @@ fn test_forged_hash_cache_does_not_keep_impostor() {
     let report = sync_and_enforce_mods(tmp.path(), &[], &mods, &[mods[0].id.clone()]).unwrap();
     assert_eq!(report.removed, vec!["zoom.jar".to_string()]);
     assert!(!jar.exists());
+}
+
+#[test]
+fn only_plain_https_links_are_opened() {
+    use zakoland_launcher::custom_mods::safe_link;
+    assert_eq!(safe_link("https://modrinth.com/mod/sodium").as_deref(), Some("https://modrinth.com/mod/sodium"));
+    assert_eq!(safe_link("https://github.com/x/y#readme").as_deref(), Some("https://github.com/x/y#readme"));
+    assert_eq!(safe_link("http://modrinth.com/mod/sodium"), None);
+    assert_eq!(safe_link("https://a.com/?x=1&calc"), None);
+    assert_eq!(safe_link("https://a.com/%PATH%"), None);
+    assert_eq!(safe_link("https://a.com/\"x"), None);
+    assert_eq!(safe_link("javascript:alert(1)"), None);
 }

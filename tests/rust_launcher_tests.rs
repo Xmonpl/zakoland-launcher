@@ -7,7 +7,6 @@ use zakoland_launcher::core::{
 use zakoland_launcher::diagnostics::{collect_logs, queue_crash, redact, tail};
 use zakoland_launcher::distribution::{CLIENT_ID, REDIRECT_URI, load_distribution};
 use zakoland_launcher::java_runtime::system_java_candidates;
-use zakoland_launcher::minecraft::validate_skin_bytes;
 use zakoland_launcher::repair::repair_game_with_installer;
 use zakoland_launcher::screenshots::screenshot_files;
 use zakoland_launcher::self_update::{platform_key, unpack, version_tuple};
@@ -17,7 +16,7 @@ use zakoland_launcher::version::VERSION;
 
 #[test]
 fn test_version_and_semver() {
-    assert_eq!(VERSION, "0.9.6");
+    assert_eq!(VERSION, "0.9.7");
     assert_eq!(version_tuple("0.8.3").unwrap(), (0, 8, 3));
     assert_eq!(version_tuple("v1.2.3").unwrap(), (1, 2, 3));
     assert!(version_tuple("01.2.3").is_err());
@@ -118,13 +117,8 @@ fn test_diagnostics_redaction_and_logs() {
 }
 
 #[test]
-fn test_java_candidates_and_skin_validation() {
+fn test_java_candidates() {
     let _candidates = system_java_candidates();
-    let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]));
-    let mut buf = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
-    assert_eq!(validate_skin_bytes(&buf.into_inner()).unwrap(), (64, 64));
-    assert!(validate_skin_bytes(b"not a png").is_err());
 }
 
 #[test]
@@ -190,27 +184,6 @@ fn test_sync_pack_empty_and_state() {
     let hash = file_sha256(&tmp.path().join(".zakoland-managed.json")).unwrap();
     assert_eq!(hash.len(), 64);
     assert!(unpack(&tmp.path().join("missing.tar.gz"), tmp.path(), "ZakolandLauncher").is_err());
-}
-
-#[test]
-fn skin_renders_front_and_face_for_both_formats() {
-    use image::{ImageFormat, Rgba, RgbaImage};
-    use std::io::Cursor;
-    use zakoland_launcher::visuals::{skin_face_png, skin_front_png};
-
-    for height in [32u32, 64] {
-        let img = RgbaImage::from_pixel(64, height, Rgba([200, 100, 50, 255]));
-        let mut buf = Cursor::new(Vec::new());
-        img.write_to(&mut buf, ImageFormat::Png).unwrap();
-        let bytes = buf.into_inner();
-        for slim in [false, true] {
-            let front = image::load_from_memory(&skin_front_png(&bytes, slim, 4).unwrap()).unwrap();
-            assert_eq!((front.width(), front.height()), (64, 128));
-        }
-        let face = image::load_from_memory(&skin_face_png(&bytes, 4).unwrap()).unwrap();
-        assert_eq!((face.width(), face.height()), (32, 32));
-    }
-    assert!(skin_front_png(b"not a png", false, 4).is_err());
 }
 
 #[test]
@@ -320,4 +293,23 @@ fn test_parallel_try_runs_all_and_reports_first_error() {
     assert_eq!(last, (200, 200));
     let err = parallel_try(&items, 4, |_, _| {}, |i| if *i == 50 { anyhow::bail!("boom") } else { Ok(()) });
     assert_eq!(err.unwrap_err().to_string(), "boom");
+}
+
+#[test]
+fn account_head_is_cached_per_profile_and_replaced_when_it_changes() {
+    use zakoland_launcher::visuals::{cached_account_head, profile_hex, store_account_head};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let id = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
+    assert_eq!(profile_hex(id).as_deref(), Some("069a79f444e94726a5befca90e38aaf5"));
+    assert_eq!(profile_hex("../../etc/passwd"), None);
+    assert!(cached_account_head(tmp.path(), id).is_none());
+    assert!(store_account_head(tmp.path(), id, b"<html>not a png").is_err());
+
+    let png = |n: u8| [b"\x89PNG\r\n\x1a\n".as_slice(), &[n; 8]].concat();
+    let first = store_account_head(tmp.path(), id, &png(1)).unwrap();
+    assert_eq!(cached_account_head(tmp.path(), id), Some(first.clone()));
+    let second = store_account_head(tmp.path(), id, &png(2)).unwrap();
+    assert_ne!(first, second, "a new skin gets a new path, so GPUI shows it");
+    assert!(!first.exists());
+    assert_eq!(cached_account_head(tmp.path(), id), Some(second));
 }

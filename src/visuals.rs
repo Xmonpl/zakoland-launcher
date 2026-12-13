@@ -1,15 +1,13 @@
-//! Image helpers for the UI: screenshot thumbnails and Minecraft skin renders.
+//! Image helpers for the UI: screenshot thumbnails and the account head.
 
 use crate::core::read_limited;
 use crate::screenshots::ScreenshotEntry;
-use anyhow::{Context, Result, anyhow};
-use base64::Engine;
-use image::imageops::{self, FilterType};
-use image::{ImageFormat, Rgba, RgbaImage};
+use anyhow::{Result, anyhow};
+use image::ImageFormat;
+use image::imageops::FilterType;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 const MAX_THUMB_PIXELS: u64 = 60_000_000;
@@ -22,10 +20,15 @@ fn hash_of<T: Hash>(value: &T) -> u64 {
 
 pub fn thumb_path(base: &Path, entry: &ScreenshotEntry) -> PathBuf {
     let key = hash_of(&(entry.path.to_string_lossy().to_string(), entry.modified_ns, entry.size_bytes));
-    base.join("cache").join("thumbs").join(format!("{key:016x}.jpg"))
+    // -16x9: thumbnails are cropped to the gallery's tile shape (older ones kept the shot's shape)
+    base.join("cache").join("thumbs").join(format!("{key:016x}-16x9.jpg"))
 }
 
-/// Creates missing thumbnails (960 px wide max). Returns how many were created.
+/// Gallery tiles are 16:9 and every thumbnail is cropped to exactly that, so the picture fills its
+/// tile without being cut by it (GPUI would then round corners that lie outside the tile).
+pub const THUMB_RATIO: f32 = 16.0 / 9.0;
+
+/// Creates missing thumbnails (960 × 540, centre-cropped). Returns how many were created.
 pub fn build_thumbnails(base: &Path, entries: &[ScreenshotEntry]) -> usize {
     let mut created = 0;
     for entry in entries.iter().take(60) {
@@ -49,150 +52,74 @@ fn make_thumbnail(src: &Path, dst: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let img = image::open(src)?;
-    let thumb = img.resize(960, 600, FilterType::Triangle).to_rgb8();
+    let thumb = img.resize_to_fill(960, 540, FilterType::Triangle).to_rgb8();
     let tmp = dst.with_extension("tmp");
     thumb.save_with_format(&tmp, ImageFormat::Jpeg)?;
     fs::rename(&tmp, dst)?;
     Ok(())
 }
 
-// ---------------------------------------------------------------- skins
+// ---------------------------------------------------------------- account head
 
-fn blit(dst: &mut RgbaImage, src: &RgbaImage, sx: u32, sy: u32, w: u32, h: u32, dx: u32, dy: u32, overlay: bool, flip: bool) {
-    for y in 0..h {
-        for x in 0..w {
-            let px_x = if flip { sx + (w - 1 - x) } else { sx + x };
-            let px_y = sy + y;
-            if px_x >= src.width() || px_y >= src.height() {
-                continue;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// The profile id as 32 hex digits, or None.
+pub fn profile_hex(uuid: &str) -> Option<String> {
+    let id: String = uuid.chars().filter(|c| *c != '-').collect();
+    (id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
+}
+
+/// Where the account's head picture from mc-heads.net is cached. The name carries a hash of the
+/// picture, because GPUI keeps an image for the whole session by its path: a changed skin gets a new
+/// file and shows up at once.
+fn head_dir(base: &Path) -> PathBuf {
+    base.join("cache").join("heads")
+}
+
+/// The head picture saved last time, shown at once before the fresh one arrives.
+pub fn cached_account_head(base: &Path, uuid: &str) -> Option<PathBuf> {
+    let id = profile_hex(uuid)?;
+    let prefix = format!("{id}-");
+    fs::read_dir(head_dir(base))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".png")))
+        .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// Saves a downloaded head picture under a name made of the profile id and the picture's hash,
+/// removing that profile's older pictures.
+pub fn store_account_head(base: &Path, uuid: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let id = profile_hex(uuid).ok_or_else(|| anyhow!("Nieprawidłowy identyfikator profilu."))?;
+    if !bytes.starts_with(PNG_MAGIC) {
+        return Err(anyhow!("To nie jest obraz PNG."));
+    }
+    let dir = head_dir(base);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{id}-{:016x}.png", hash_of(&bytes)));
+    if !path.is_file() {
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &path)?;
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            if p != path && name.starts_with(&format!("{id}-")) {
+                let _ = fs::remove_file(&p);
             }
-            let mut p = *src.get_pixel(px_x, px_y);
-            if overlay {
-                if p[3] == 0 {
-                    continue;
-                }
-                let under = *dst.get_pixel(dx + x, dy + y);
-                let a = p[3] as f32 / 255.0;
-                for c in 0..3 {
-                    p[c] = (p[c] as f32 * a + under[c] as f32 * (1.0 - a)) as u8;
-                }
-                p[3] = 255;
-            } else {
-                p[3] = 255;
-            }
-            dst.put_pixel(dx + x, dy + y, p);
         }
     }
+    Ok(path)
 }
 
-fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
-    let mut out = Cursor::new(Vec::new());
-    img.write_to(&mut out, ImageFormat::Png)?;
-    Ok(out.into_inner())
-}
-
-fn load_skin(bytes: &[u8]) -> Result<RgbaImage> {
-    let img = image::load_from_memory(bytes)?.to_rgba8();
-    if img.width() != 64 || !(img.height() == 64 || img.height() == 32) {
-        return Err(anyhow!("Nieprawidłowy rozmiar skina."));
-    }
-    Ok(img)
-}
-
-/// Front view of a full skin, scaled with nearest neighbour.
-pub fn skin_front_png(bytes: &[u8], slim: bool, scale: u32) -> Result<Vec<u8>> {
-    let skin = load_skin(bytes)?;
-    let legacy = skin.height() == 32;
-    let mut c = RgbaImage::from_pixel(16, 32, Rgba([0, 0, 0, 0]));
-    let aw = if slim { 3 } else { 4 };
-
-    blit(&mut c, &skin, 8, 8, 8, 8, 4, 0, false, false);
-    blit(&mut c, &skin, 40, 8, 8, 8, 4, 0, true, false);
-    blit(&mut c, &skin, 20, 20, 8, 12, 4, 8, false, false);
-    if !legacy {
-        blit(&mut c, &skin, 20, 36, 8, 12, 4, 8, true, false);
-    }
-    // arm on the viewer's left
-    blit(&mut c, &skin, 44, 20, aw, 12, 4 - aw, 8, false, false);
-    if !legacy {
-        blit(&mut c, &skin, 44, 36, aw, 12, 4 - aw, 8, true, false);
-    }
-    // arm on the viewer's right
-    if legacy {
-        blit(&mut c, &skin, 44, 20, aw, 12, 12, 8, false, true);
-    } else {
-        blit(&mut c, &skin, 36, 52, aw, 12, 12, 8, false, false);
-        blit(&mut c, &skin, 52, 52, aw, 12, 12, 8, true, false);
-    }
-    // legs
-    blit(&mut c, &skin, 4, 20, 4, 12, 4, 20, false, false);
-    if !legacy {
-        blit(&mut c, &skin, 4, 36, 4, 12, 4, 20, true, false);
-    }
-    if legacy {
-        blit(&mut c, &skin, 4, 20, 4, 12, 8, 20, false, true);
-    } else {
-        blit(&mut c, &skin, 20, 52, 4, 12, 8, 20, false, false);
-        blit(&mut c, &skin, 4, 52, 4, 12, 8, 20, true, false);
-    }
-    let big = imageops::resize(&c, 16 * scale, 32 * scale, FilterType::Nearest);
-    encode_png(&big)
-}
-
-pub fn skin_face_png(bytes: &[u8], scale: u32) -> Result<Vec<u8>> {
-    let skin = load_skin(bytes)?;
-    let mut c = RgbaImage::from_pixel(8, 8, Rgba([0, 0, 0, 255]));
-    blit(&mut c, &skin, 8, 8, 8, 8, 0, 0, false, false);
-    blit(&mut c, &skin, 40, 8, 8, 8, 0, 0, true, false);
-    let big = imageops::resize(&c, 8 * scale, 8 * scale, FilterType::Nearest);
-    encode_png(&big)
-}
-
-pub struct SkinRender {
-    pub front: PathBuf,
-    pub face: PathBuf,
-}
-
-/// Renders (and caches on disk) the front view and face of a skin.
-pub fn render_skin(base: &Path, bytes: &[u8], slim: bool) -> Result<SkinRender> {
-    let key = hash_of(&(bytes.to_vec(), slim));
-    let dir = base.join("cache").join("skins");
-    fs::create_dir_all(&dir)?;
-    let front = dir.join(format!("{key:016x}-front.png"));
-    let face = dir.join(format!("{key:016x}-face.png"));
-    if !front.is_file() {
-        fs::write(&front, skin_front_png(bytes, slim, 12)?)?;
-    }
-    if !face.is_file() {
-        fs::write(&face, skin_face_png(bytes, 8)?)?;
-    }
-    Ok(SkinRender { front, face })
-}
-
-/// Downloads the account's current skin from Mojang. Returns (png bytes, is_slim).
-pub fn fetch_account_skin(uuid: &str) -> Result<(Vec<u8>, bool)> {
-    let id: String = uuid.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    if id.len() != 32 {
-        return Err(anyhow!("Nieprawidłowy identyfikator profilu."));
-    }
-    let url = format!("https://sessionserver.mojang.com/session/minecraft/profile/{id}");
-    let body = read_limited(&url, 200_000)?;
-    let json: serde_json::Value = serde_json::from_slice(&body)?;
-    let encoded = json["properties"]
-        .as_array()
-        .and_then(|a| a.iter().find(|p| p["name"] == "textures"))
-        .and_then(|p| p["value"].as_str())
-        .context("Brak tekstur w profilu.")?;
-    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded)?;
-    let tex: serde_json::Value = serde_json::from_slice(&decoded)?;
-    let skin = &tex["textures"]["SKIN"];
-    let skin_url = skin["url"].as_str().context("Brak skina w profilu.")?;
-    if !skin_url.starts_with("https://") {
-        return Err(anyhow!("Nieobsługiwany adres skina."));
-    }
-    let slim = skin["metadata"]["model"].as_str() == Some("slim");
-    let bytes = read_limited(skin_url, 2_000_000)?;
-    Ok((bytes, slim))
+/// Downloads the account's head (face with the hat layer, 64 px) from mc-heads.net by profile id.
+pub fn fetch_account_head(base: &Path, uuid: &str) -> Result<PathBuf> {
+    let id = profile_hex(uuid).ok_or_else(|| anyhow!("Nieprawidłowy identyfikator profilu."))?;
+    let bytes = read_limited(&format!("https://mc-heads.net/avatar/{id}/64"), 512 * 1024)?;
+    store_account_head(base, &id, &bytes)
 }
 
 /// Caches and returns the local PNG path for a mod icon.

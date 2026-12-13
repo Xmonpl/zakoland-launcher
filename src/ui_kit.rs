@@ -20,6 +20,10 @@ pub const GREEN: u32 = 0x5ee08a;
 pub const AMBER: u32 = 0xf0a65e;
 pub const ROSE: u32 = 0xf38ba0;
 pub const DISCORD_BLURPLE: u32 = 0x5865f2;
+// Kolory z press kitu (zakoland.pl/media).
+pub const SUNSET: u32 = 0xe85b11;
+pub const BLOOD: u32 = 0x7d0f0e;
+pub const CHOCOLATE: u32 = 0x301300;
 
 pub fn alpha(color: u32, a: u8) -> Rgba {
     rgba((color << 8) | a as u32)
