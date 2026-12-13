@@ -42,10 +42,11 @@ if ! mv "$stage/new" "$install_root/app"; then
 fi
 ln -sfn "$install_root/app/ZakolandLauncher" "$bin_dir/zakoland-launcher"
 escaped_executable=$(printf '%s' "$install_root/app/ZakolandLauncher" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g; s/%/%%/g')
-# Icon= takes a plain path (no quoting or escapes); fall back to a theme icon for odd paths.
+# Icon= is a plain string: spaces are fine, but a backslash or control character would be read
+# as an escape or end the line, so such a path falls back to a theme icon.
 app_icon="$install_root/app/zakoland.png"
 case "$app_icon" in
-    *[!A-Za-z0-9._/-]*) app_icon=applications-games ;;
+    *\\*|*[[:cntrl:]]*) app_icon=applications-games ;;
 esac
 [ -f "$install_root/app/zakoland.png" ] || app_icon=applications-games
 cat > "$applications/pl.zakoland.launcher.desktop" <<EOF
