@@ -1,6 +1,6 @@
 [package]
 name = "zakoland-launcher"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2024"
 description = "Zakoland Minecraft Roleplay Launcher (GPUI Edition)"
 
@@ -42,6 +42,10 @@ uuid = { version = "1.10", features = ["v4"] }
 # Windows Credential Manager for the Microsoft session and the non-premium account (src/secrets.rs).
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+# Icon of ZakolandLauncher.exe and ZakolandUpdater.exe (build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 # grid 0.18 (gpui → taffy =0.9.0) z poprawką przepełnienia w expand_rows/expand_cols z grid 1.0.1 (RUSTSEC / GHSA
 # „Integer Overflow in Grid::expand_rows”). Usunąć, gdy gpui przejdzie na taffy z grid >= 1.0.1.

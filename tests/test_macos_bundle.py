@@ -3,7 +3,7 @@ import plistlib
 import tempfile
 import unittest
 from unittest.mock import patch
-from scripts.build_release import configure_macos_bundle
+from scripts.build_release import configure_macos_bundle, install_macos_icon
 from scripts.release_meta import VERSION
 
 
@@ -25,3 +25,11 @@ class MacBundleTests(unittest.TestCase):
             info = plistlib.loads(path.read_bytes())
             self.assertEqual(info['CFBundleIdentifier'],'pl.zakoland.launcher')
             self.assertEqual(info['CFBundleShortVersionString'], VERSION)
+            self.assertEqual(info['CFBundleIconFile'], 'ZakolandLauncher')
+
+    def test_icon_is_copied_into_the_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / 'Test.app'
+            install_macos_icon(app)
+            icon = app / 'Contents/Resources/ZakolandLauncher.icns'
+            self.assertEqual(icon.read_bytes()[:4], b'icns')

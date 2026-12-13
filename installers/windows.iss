@@ -19,6 +19,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\app\ZakolandLauncher.exe
+SetupIconFile=..\assets\icons\zakoland.ico
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes

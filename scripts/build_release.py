@@ -14,6 +14,16 @@ from scripts.release_meta import VERSION, platform_key
 
 
 
+MAC_ICON = 'ZakolandLauncher'
+
+
+def install_macos_icon(app):
+    """Puts the app icon in the bundle; Info.plist names it in CFBundleIconFile."""
+    resources = app / 'Contents/Resources'
+    resources.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / 'assets/icons/zakoland.icns', resources / f'{MAC_ICON}.icns')
+
+
 def configure_macos_bundle(app):
     plist = app / 'Contents/Info.plist'
     with plist.open('rb') as source:
@@ -21,6 +31,7 @@ def configure_macos_bundle(app):
     info['NSMicrophoneUsageDescription'] = 'Minecraft używa mikrofonu do rozmów z innymi graczami przez Simple Voice Chat.'
     info['CFBundleShortVersionString'] = VERSION
     info['CFBundleVersion'] = VERSION
+    info['CFBundleIconFile'] = MAC_ICON
     with plist.open('wb') as output:
         plistlib.dump(info, output)
     # Changing Info.plist invalidates the outer bundle signature. Nested binaries
@@ -57,6 +68,7 @@ def build_rust_bundle():
         updater_bin.chmod(0o755)
         updater_fw.chmod(0o755)
         shutil.copy2(ROOT / 'zakoland_launcher/distribution.json', res_dir / 'distribution.json')
+        install_macos_icon(app)
 
         info = {
             'CFBundleName': 'ZakolandLauncher',
@@ -64,6 +76,7 @@ def build_rust_bundle():
             'CFBundleIdentifier': 'pl.zakoland.launcher',
             'CFBundleExecutable': 'ZakolandLauncher',
             'CFBundlePackageType': 'APPL',
+            'CFBundleIconFile': MAC_ICON,
             'CFBundleShortVersionString': VERSION,
             'CFBundleVersion': VERSION,
             'NSHighResolutionCapable': True,
@@ -94,6 +107,9 @@ def build_rust_bundle():
         (app_dir / updater_name).chmod(0o755)
         (internal_dir / updater_name).chmod(0o755)
     shutil.copy2(ROOT / 'zakoland_launcher/distribution.json', cfg_dir / 'distribution.json')
+    if sys.platform.startswith('linux'):
+        # the installer's .desktop entry points at it (Windows has the icon inside the .exe)
+        shutil.copy2(ROOT / 'assets/icons/zakoland.png', app_dir / 'zakoland.png')
     return 'ZakolandLauncher'
 
 

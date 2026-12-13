@@ -43,6 +43,7 @@ def main():
                     info = plistlib.load(source)
                 assert info.get('NSMicrophoneUsageDescription')
                 assert info['CFBundleShortVersionString'] == VERSION
+                assert (app / 'Contents/Resources' / (info['CFBundleIconFile'] + '.icns')).is_file()
                 signature = subprocess.run(['codesign', '-d', '--entitlements', ':-', str(app)], check=True, capture_output=True)
                 assert plistlib.loads(signature.stdout).get('com.apple.security.device.audio-input') is True
                 subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
@@ -57,6 +58,7 @@ def main():
             assert (root / 'bin/zakoland-launcher').is_symlink()
             desktop = (root / 'data/applications/pl.zakoland.launcher.desktop').read_text()
             assert f'Exec="{target}/app/ZakolandLauncher"' in desktop
+            assert f'Icon={target}/app/zakoland.png' in desktop and (target / 'app/zakoland.png').is_file()
             # Reinstall exercises the upgrade path and preserves unrelated game data.
             saved = root / 'data/ZakolandLauncher/game'
             saved.mkdir(parents=True)
