@@ -1,6 +1,6 @@
 [package]
 name = "zakoland-launcher"
-version = "0.9.8"
+version = "0.10.0"
 edition = "2024"
 description = "Zakoland Minecraft Roleplay Launcher (GPUI Edition)"
 
@@ -42,6 +42,8 @@ uuid = { version = "1.10", features = ["v4"] }
 # Windows Credential Manager for the Microsoft session and the non-premium account (src/secrets.rs).
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+# Computer identifier for HWID bans (src/hwid.rs): registry MachineGuid and the SMBIOS UUID, no WMI.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_SystemInformation"] }
 
 # Icon of ZakolandLauncher.exe and ZakolandUpdater.exe (build.rs).
 [target.'cfg(windows)'.build-dependencies]

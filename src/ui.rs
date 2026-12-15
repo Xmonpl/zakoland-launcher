@@ -1080,7 +1080,16 @@ impl ZakolandApp {
                     }
                     let _ = tx.send(UiEvent::Status(msg.to_string()));
                 })?;
-                let running = launch_game(&manifest, &game_root, &version_id, &java, &profile, memory_gb)?;
+                let _ = tx.send(UiEvent::Status("Łączenie z serwerem Zakoland…".to_string()));
+                let session = crate::session::SessionRequest {
+                    name: profile.name.clone(),
+                    hwid: crate::hwid::collect(),
+                    pack: manifest.version.clone(),
+                    mods: crate::session::mod_hashes(&game_root)?,
+                };
+                let launcher_token = crate::session::request_token(&api_base, &profile, &session)?;
+                let running =
+                    launch_game(&manifest, &game_root, &version_id, &java, &profile, memory_gb, &launcher_token)?;
                 Ok((manifest, count, running))
             })();
             crate::fastio::flush();

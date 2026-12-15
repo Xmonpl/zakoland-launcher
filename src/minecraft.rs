@@ -4,62 +4,12 @@ use crate::java_runtime::{ensure_java, game_executable};
 use crate::microsoft::MinecraftProfile;
 use crate::version::VERSION;
 use anyhow::{Result, anyhow, bail};
-use rand::RngCore;
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Klucz HMAC tokenu startowego (serwer sprawdza nim, że gra wystartowała z launchera). Nie ma go w kodzie: wydania
-/// dostają go przy kompilacji ze zmiennej `ZAKOLAND_LAUNCHER_AUTH_SECRET` (w CI — sekret repozytorium). Bez niej
-/// launcher działa, ale serwer nie uzna tokenu.
-pub const LAUNCHER_AUTH_SECRET: &str = match option_env!("ZAKOLAND_LAUNCHER_AUTH_SECRET") {
-    Some(secret) => secret,
-    None => "",
-};
-
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> String {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let hash = Sha256::digest(key);
-        k[..32].copy_from_slice(&hash);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let result = outer.finalize();
-    result.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
-pub fn generate_launcher_token(player_uuid: &str) -> String {
-    let normalized_uuid = player_uuid.replace('-', "").to_lowercase();
-    let timestamp_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut nonce = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let nonce_hex: String = nonce.iter().map(|b| format!("{:02x}", b)).collect();
-    let message = format!("{}:{}:{}", normalized_uuid, timestamp_secs, nonce_hex);
-    let hmac_hex = hmac_sha256(LAUNCHER_AUTH_SECRET.as_bytes(), message.as_bytes());
-    format!("{}:{}:{}:{}", timestamp_secs, nonce_hex, normalized_uuid, hmac_hex)
-}
 
 pub const MOJANG_VERSION_MANIFEST: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -404,6 +354,8 @@ where
         }
     }
 
+    fill_library_sha1(&agent, &mut profile_json);
+
     safe_name(&version_id)?;
     let ver_dir = root.join("versions").join(&version_id);
     fs::create_dir_all(&ver_dir)?;
@@ -427,8 +379,102 @@ where
     fs::create_dir_all(root)?;
     install_minecraft_version(&manifest.minecraft_version, root, &mut report)?;
     let java = ensure_java(&manifest.minecraft_version, root, &mut report)?;
-    let version_id = install_mod_loader(manifest, root, &mut report)?;
+    let mut version_id = install_mod_loader(manifest, root, &mut report)?;
+    if let Some((bad_id, _)) = injected_jvm_arg(root, &version_id)? {
+        // A changed version file: drop it (and the loader cache pointing at it) and install it again.
+        safe_name(&bad_id)?;
+        let _ = fs::remove_file(root.join("versions").join(&bad_id).join(format!("{bad_id}.json")));
+        let _ = fs::remove_file(loader_cache_path(root));
+        install_minecraft_version(&manifest.minecraft_version, root, &mut report)?;
+        version_id = install_mod_loader(manifest, root, &mut report)?;
+        if injected_jvm_arg(root, &version_id)?.is_some() {
+            bail!("{INJECTED_ARG_MESSAGE}");
+        }
+    }
     Ok((version_id, java))
+}
+
+/// JVM options that load foreign code into the game (agents, extra boot classpath, extra Fabric mods). Version
+/// files are user-writable, so a cheat could add one there; the launcher refuses to start with them.
+/// Java reads extra options (including `-javaagent`) from these variables; the game gets none of them, so an agent
+/// cannot slip in through the environment and an honest machine-wide setting does not look like a cheat.
+pub fn strip_java_option_env(cmd: &mut std::process::Command) {
+    for key in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+        cmd.env_remove(key);
+    }
+}
+
+pub fn forbidden_jvm_arg(arg: &str) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "-javaagent", "-agentpath", "-agentlib", "-Xbootclasspath", "-Dfabric.addMods", "-Dfabric.loadMods",
+        "-Dfabric.debug.", "-Dfabric.classPathGroups",
+    ];
+    let a = arg.trim_start();
+    PREFIXES.iter().any(|p| a.starts_with(p))
+}
+
+const INJECTED_ARG_MESSAGE: &str = "Pliki gry zostały zmienione (niedozwolony argument Javy). Użyj „Napraw grę”.";
+
+/// First forbidden JVM argument in the version chain, with the id of the version file holding it. Every argument
+/// counts, whatever its OS rules say.
+pub fn injected_jvm_arg(root: &Path, version_id: &str) -> Result<Option<(String, String)>> {
+    for ver in load_version_chain(root, version_id)?.iter().rev() {
+        let id = ver.get("id").and_then(|v| v.as_str()).unwrap_or(version_id).to_string();
+        let Some(jvm) = ver.get("arguments").and_then(|a| a.get("jvm")).and_then(|j| j.as_array()) else {
+            continue;
+        };
+        for item in jvm {
+            let values: Vec<&str> = match item {
+                serde_json::Value::String(s) => vec![s.as_str()],
+                serde_json::Value::Object(o) => match o.get("value") {
+                    Some(serde_json::Value::String(s)) => vec![s.as_str()],
+                    Some(serde_json::Value::Array(list)) => list.iter().filter_map(|v| v.as_str()).collect(),
+                    _ => vec![],
+                },
+                _ => vec![],
+            };
+            if let Some(bad) = values.into_iter().find(|v| forbidden_jvm_arg(v)) {
+                return Ok(Some((id, bad.to_string())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The 40-hex SHA-1 from a Maven `.sha1` file (`<hash>` or `<hash>  <file>`).
+pub fn parse_sha1_sidecar(text: &str) -> Option<String> {
+    let first = text.split_whitespace().next()?.to_lowercase();
+    (first.len() == 40 && first.chars().all(|c| c.is_ascii_hexdigit())).then_some(first)
+}
+
+/// Loader profiles may list libraries without a SHA-1; take it from Maven's `.sha1` next to the jar so the jar is
+/// verified like the rest. Best effort: without the sidecar the library keeps today's existence check.
+fn fill_library_sha1(agent: &ureq::Agent, profile_json: &mut serde_json::Value) {
+    let Some(libs) = profile_json.get_mut("libraries").and_then(|l| l.as_array_mut()) else {
+        return;
+    };
+    for lib in libs.iter_mut() {
+        if lib.get("sha1").is_some() || lib.get("downloads").is_some() {
+            continue;
+        }
+        let (Some(name), Some(base)) = (lib.get("name").and_then(|v| v.as_str()), lib.get("url").and_then(|v| v.as_str()))
+        else {
+            continue;
+        };
+        let Ok(rel) = maven_coord_to_path(name) else { continue };
+        let url = format!("{}/{rel}.sha1", base.trim_end_matches('/'));
+        let mut text = String::new();
+        let fetched = agent
+            .get(&url)
+            .call()
+            .ok()
+            .and_then(|r| { use std::io::Read; r.into_reader().take(128).read_to_string(&mut text).ok() });
+        if let (Some(_), Some(sha1)) = (fetched, parse_sha1_sidecar(&text)) {
+            if let Some(obj) = lib.as_object_mut() {
+                obj.insert("sha1".to_string(), serde_json::Value::String(sha1));
+            }
+        }
+    }
 }
 
 fn load_version_chain(root: &Path, version_id: &str) -> Result<Vec<serde_json::Value>> {
@@ -523,12 +569,16 @@ pub fn launch_game(
     java: &Path,
     profile: &MinecraftProfile,
     memory_gb: u32,
+    launcher_token: &str,
 ) -> Result<RunningGame> {
     if profile.access_token.trim().is_empty() || profile.id.trim().is_empty() {
         bail!("Brak ważnej sesji Minecraft.");
     }
     let java_bin = game_executable(java);
 
+    if injected_jvm_arg(root, version_id)?.is_some() {
+        bail!("{INJECTED_ARG_MESSAGE}");
+    }
     let chain = load_version_chain(root, version_id)?;
     let base_ver = chain.first().ok_or_else(|| anyhow!("Brak wersji bazowej"))?;
     let top_ver = chain.last().ok_or_else(|| anyhow!("Brak wersji docelowej"))?;
@@ -684,10 +734,12 @@ pub fn launch_game(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    let auth_token = generate_launcher_token(&profile.id);
+    // Token sesji z API (src/session.rs). Mod zakoland-admin pokazuje go proxy i serwerowi.
+    let auth_token = launcher_token.to_string();
     final_args.insert(1, format!("-Dzakoland.launcher.token={auth_token}"));
 
     let mut command = crate::process::command(&java_bin);
+    strip_java_option_env(&mut command);
     let mut secrets = vec![profile.access_token.clone(), auth_token.clone()];
     if let Some(offline) = &profile.offline {
         // Mod zakoland-admin odpowiada tym proxy Zakoland przy logowaniu (kanał zakoland:auth), tylko temu serwerowi.
@@ -704,6 +756,8 @@ pub fn launch_game(
     let child = command
         .args(&final_args)
         .env("ZAKOLAND_LAUNCHER_TOKEN", &auth_token)
+        // Mody odpowiadają na pytania o token i hasło tylko temu serwerowi (obcy serwer ich nie zbierze).
+        .env("ZAKOLAND_SERVER", &manifest.server)
         .env("ZAKOLAND_LAUNCHER_PID", std::process::id().to_string())
         .current_dir(root)
         .stdout(Stdio::from(out_file))
@@ -739,25 +793,84 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn write_version(root: &Path, id: &str, json: serde_json::Value) {
+        let dir = root.join("versions").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{id}.json")), json.to_string()).unwrap();
+    }
+
+    fn injected_root() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_version(dir.path(), "1.21", serde_json::json!({"id": "1.21", "mainClass": "net.minecraft.client.main.Main",
+            "arguments": {"jvm": ["-Djava.library.path=${natives_directory}", "-cp", "${classpath}"], "game": []}}));
+        write_version(dir.path(), "fabric-1.21", serde_json::json!({"id": "fabric-1.21", "inheritsFrom": "1.21",
+            "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+            "arguments": {"jvm": ["-DFabricMcEmu= net.minecraft.client.main.Main ", {"rules": [], "value": ["-javaagent:/tmp/cheat.jar"]}]}}));
+        dir
+    }
+
     #[test]
-    fn test_launcher_token_generation() {
-        let uuid = "550e8400-e29b-41d4-a716-446655440000";
-        let token = generate_launcher_token(uuid);
-        let parts: Vec<&str> = token.split(':').collect();
-        assert_eq!(parts.len(), 4);
+    fn forbidden_jvm_args_detected() {
+        for bad in ["-javaagent:x.jar", "-agentpath:/x.so", "-agentlib:jdwp=transport=dt_socket", "-Xbootclasspath/a:x.jar",
+            "-Dfabric.addMods=/tmp/x.jar", "-Dfabric.loadMods=x", "-Dfabric.debug.disableClassPathIsolation",
+            "-Dfabric.classPathGroups=x"] {
+            assert!(forbidden_jvm_arg(bad), "{bad}");
+        }
+        for ok in ["-Xmx4G", "-Djava.library.path=/x", "-cp", "${classpath}", "-XstartOnFirstThread",
+            "-DFabricMcEmu= net.minecraft.client.main.Main ", "-Dzakoland.launcher.token=zk2.a.b"] {
+            assert!(!forbidden_jvm_arg(ok), "{ok}");
+        }
+    }
 
-        let timestamp: u64 = parts[0].parse().expect("Valid timestamp");
-        assert!(timestamp > 1700000000);
-        assert_eq!(parts[1].len(), 32); // 16 bytes hex
-        assert_eq!(parts[2], "550e8400e29b41d4a716446655440000");
-        assert_eq!(parts[3].len(), 64); // SHA256 HMAC hex
-
-        // Test HMAC consistency
-        let expected_hmac = hmac_sha256(
-            LAUNCHER_AUTH_SECRET.as_bytes(),
-            format!("{}:{}:{}", parts[2], parts[0], parts[1]).as_bytes(),
+    #[test]
+    fn injected_version_json_detected() {
+        let dir = injected_root();
+        assert_eq!(
+            injected_jvm_arg(dir.path(), "fabric-1.21").unwrap(),
+            Some(("fabric-1.21".to_string(), "-javaagent:/tmp/cheat.jar".to_string()))
         );
-        assert_eq!(parts[3], expected_hmac);
+        assert_eq!(injected_jvm_arg(dir.path(), "1.21").unwrap(), None);
+    }
+
+    #[test]
+    fn launch_rejects_injected_version_json() {
+        let dir = injected_root();
+        let manifest = Manifest {
+            name: "Zakoland".into(), minecraft_version: "1.21".into(), loader: "fabric".into(),
+            loader_version: String::new(), server: "zakoland.pl".into(), files: vec![], version: "1".into(),
+            changelog: String::new(),
+        };
+        let profile = MinecraftProfile {
+            id: "a".repeat(32), name: "Gracz".into(), access_token: "t".into(), refresh_token: String::new(), offline: None,
+        };
+        let err = launch_game(&manifest, dir.path(), "fabric-1.21", Path::new("/nonexistent/java"), &profile, 4, "zk2.a.b")
+            .err()
+            .expect("launch must refuse");
+        assert!(err.to_string().contains("niedozwolony argument Javy"), "{err}");
+    }
+
+    #[test]
+    fn java_option_env_is_stripped() {
+        let mut cmd = std::process::Command::new("java");
+        strip_java_option_env(&mut cmd);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for key in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"] {
+            assert!(removed.iter().any(|k| k == key), "{key} not removed");
+        }
+    }
+
+    #[test]
+    fn sha1_sidecar_parsing() {
+        assert_eq!(
+            parse_sha1_sidecar("DA39A3EE5E6B4B0D3255BFEF95601890AFD80709  fabric-loader.jar\n"),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709".to_string())
+        );
+        assert_eq!(parse_sha1_sidecar("<html>404</html>"), None);
+        assert_eq!(parse_sha1_sidecar(""), None);
     }
 
     #[test]
