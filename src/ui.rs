@@ -78,6 +78,7 @@ pub enum UiEvent {
     LauncherUpdateReady(Option<PreparedUpdate>),
     LauncherUpdateStatus(String),
     CustomModsLoaded(Vec<crate::custom_mods::CustomMod>),
+    ChangelogLoaded(Vec<crate::changelog::ChangelogEntry>),
     CustomModIconReady(String, PathBuf),
     ModNotificationsReceived(Vec<crate::custom_mods::CustomModNotification>, Vec<crate::custom_mods::CustomModSubmission>),
     CustomModSubmissionResult(Result<String, String>),
@@ -162,6 +163,8 @@ pub struct ZakolandApp {
     pub offline_error: Option<String>,
     // Logs modal
     pub logs_modal_open: bool,
+    pub changelog_modal_open: bool,
+    pub changelog: Vec<crate::changelog::ChangelogEntry>,
     pub log_entries: Vec<LogEntry>,
     pub selected_log_idx: usize,
     pub account_face: Option<PathBuf>,
@@ -364,6 +367,8 @@ impl ZakolandApp {
             offline_focus: None,
             offline_error: None,
             logs_modal_open: false,
+            changelog_modal_open: false,
+            changelog: Vec::new(),
             log_entries: Vec::new(),
             selected_log_idx: 0,
             account_face: None,
@@ -438,6 +443,7 @@ impl ZakolandApp {
         app.request_thumbs();
         app.refresh_services();
         app.refresh_custom_mods();
+        app.refresh_changelog();
         app.check_mod_notifications();
         if is_packaged_install() && !app.services.launcher_api_url.is_empty() {
             app.check_launcher_update();
@@ -747,6 +753,9 @@ impl ZakolandApp {
                     UiEvent::CustomModsLoaded(mods) => {
                         self.spawn_fetch_mod_icons(&mods);
                         self.custom_mods = mods;
+                    }
+                    UiEvent::ChangelogLoaded(entries) => {
+                        self.changelog = entries;
                     }
                     UiEvent::CustomModIconReady(mod_id, path) => {
                         self.mod_icons.insert(mod_id, path);
@@ -1240,7 +1249,7 @@ impl ZakolandApp {
                 cx.notify();
             }
         }
-        let idle = self.tab == NavTab::Home && !self.login_modal_open && !self.logs_modal_open && self.splash_until.is_none();
+        let idle = self.tab == NavTab::Home && !self.login_modal_open && !self.logs_modal_open && !self.changelog_modal_open && self.splash_until.is_none();
         if idle && self.hero_count() > 1 {
             self.hero_ticks += 1;
             if self.hero_ticks >= 90 {
@@ -1293,6 +1302,33 @@ impl ZakolandApp {
                 let _ = tx.send(UiEvent::CustomModsLoaded(mods));
             }
         });
+    }
+
+    pub fn refresh_changelog(&self) {
+        let tx = self.tx.clone();
+        let api_base = crate::custom_mods::extract_api_base(&self.services.manifest_url);
+        std::thread::spawn(move || {
+            if let Ok(entries) = crate::changelog::fetch_changelog(&api_base) {
+                let _ = tx.send(UiEvent::ChangelogLoaded(entries));
+            }
+        });
+    }
+
+    /// Fetched release notes, or only the installed pack's own when the API could not be reached.
+    pub fn changelog_entries(&self) -> Vec<crate::changelog::ChangelogEntry> {
+        if !self.changelog.is_empty() {
+            return self.changelog.clone();
+        }
+        self.manifest
+            .iter()
+            .filter(|m| !m.changelog.is_empty())
+            .map(|m| crate::changelog::ChangelogEntry {
+                version: m.version.clone(),
+                date: String::new(),
+                changelog: m.changelog.clone(),
+                active: true,
+            })
+            .collect()
     }
 
     pub fn check_mod_notifications(&mut self) {

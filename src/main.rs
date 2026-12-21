@@ -23,6 +23,14 @@ fn main() {
             },
             |_window, cx| cx.new(ZakolandApp::new),
         );
+        // macOS (i każdy system): zamknięcie ostatniego okna kończy program — inaczej czerwony przycisk chował
+        // okno, a launcher zostawał w Docku bez okna i bez możliwości powrotu.
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

@@ -436,9 +436,9 @@ impl ZakolandApp {
                 .justify_center()
                 .cursor_pointer()
                 .hover(move |s| if danger { s.bg(rgb(0xc42b3c)) } else { s.bg(alpha(0xffffff, 0x18)) })
-                // Windows: natywne przyciski (przywracanie po maksymalizacji, Snap Layouts) — kliknięcie nie
-                // dochodzi wtedy do on_click. Linux nie ma obszarów sterowania, więc tam działa on_click.
-                .window_control_area(area)
+                // Bez window_control_area: GPUI 0.2.2 na Windows obsługuje natywny przycisk tylko wtedy, gdy nikt nie
+                // przejmie wciśnięcia, a fokus korzenia okna (track_focus) robi prevent_default przy każdym kliknięciu —
+                // natywne „X” nic nie robiło. Zwykły przycisk w obszarze klienta działa jak każdy inny w launcherze.
                 .on_click(move |_, window, cx| match area {
                     WindowControlArea::Min => window.minimize_window(),
                     WindowControlArea::Max => window.zoom_window(),
@@ -1009,9 +1009,15 @@ impl ZakolandApp {
             .as_ref()
             .map(|m| m.changelog.clone())
             .filter(|s| !s.is_empty())
+            .or_else(|| self.changelog.iter().find(|e| e.active).map(|e| e.changelog.clone()))
             .unwrap_or_else(|| "Przed każdym startem sprawdzamy pliki i dociągamy, czego brakuje.".to_string());
         self.news_card("card-pack", self.scene(Scene::Sunset), alpha(GOLD, 0x90))
             .flex_1()
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.changelog_modal_open = true;
+                app.refresh_changelog();
+                cx.notify();
+            }))
             .child(self.card_body(Icon::Sparkles, format!("PACZKA · {ver}"), title, body))
             .child(
                 div().absolute().top(px(12.0)).right(px(12.0)).child(
@@ -2493,6 +2499,67 @@ impl ZakolandApp {
         self.scrim().child(panel_el).into_any_element()
     }
 
+    fn view_changelog_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entries = self.changelog_entries();
+        let mut list = div().id("changelog-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3();
+        if entries.is_empty() {
+            list = list.child(
+                div().text_sm().text_color(rgb(MUTED)).child("Brak listy zmian. Sprawdź połączenie z internetem i otwórz okno ponownie."),
+            );
+        }
+        for entry in entries {
+            let mut head = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(entry.version.clone()))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(entry.day()));
+            if entry.active {
+                head = head.child(div().text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(rgb(GOLD)).child("AKTUALNA"));
+            }
+            list = list.child(
+                div()
+                    .flex_shrink_0()
+                    .p_4()
+                    .rounded(px(14.0))
+                    .bg(alpha(0xffffff, 0x0a))
+                    .border_1()
+                    .border_color(if entry.active { alpha(GOLD, 0x60) } else { alpha(0xffffff, 0x10) })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(head)
+                    .child(div().text_sm().line_height(px(20.0)).text_color(rgb(0xd5d6e0)).child(entry.changelog)),
+            );
+        }
+        let panel_el = panel()
+            .w(px(640.0))
+            .h(px(520.0))
+            .p_6()
+            .gap_4()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(section_title(Icon::Sparkles, "Co nowego"))
+                    .child(icon_button("btn-close-changelog", Icon::Close, 36.0).on_click(cx.listener(|app, _, _, cx| {
+                        app.changelog_modal_open = false;
+                        cx.notify();
+                    }))),
+            )
+            .child(list);
+        let panel_el = once(self.anim_on(), panel_el, "changelog-panel", 380, |el, t| {
+            let e = ease_out_back(t);
+            el.opacity(t).mt(px((1.0 - e) * 24.0))
+        });
+        self.scrim().child(panel_el).into_any_element()
+    }
+
     fn view_lightbox(&self, idx: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let anim = self.anim_on();
         let item = self.screenshots.get(idx)?;
@@ -2812,6 +2879,8 @@ impl Render for ZakolandApp {
                             app.lightbox = None;
                         } else if app.logs_modal_open {
                             app.logs_modal_open = false;
+                        } else if app.changelog_modal_open {
+                            app.changelog_modal_open = false;
                         } else if app.custom_mod_modal_open {
                             app.custom_mod_modal_open = false;
                         } else {
@@ -2867,6 +2936,8 @@ impl Render for ZakolandApp {
             root = root.child(self.view_login_modal(cx));
         } else if self.logs_modal_open {
             root = root.child(self.view_logs_modal(cx));
+        } else if self.changelog_modal_open {
+            root = root.child(self.view_changelog_modal(cx));
         } else if self.custom_mod_modal_open {
             root = root.child(self.view_custom_mod_modal(cx));
         }

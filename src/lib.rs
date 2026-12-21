@@ -1,5 +1,6 @@
 pub mod art;
 pub mod assets;
+pub mod changelog;
 pub mod core;
 pub mod custom_mods;
 pub mod diagnostics;
