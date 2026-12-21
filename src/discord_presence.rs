@@ -123,7 +123,10 @@ fn run_presence_loop(application_id: &str, pid: u32, server: &str, running: &Arc
                             "state": state_str,
                             "assets": { "large_image": LOGO, "large_text": "Zakoland" },
                             "timestamps": { "start": started_ms },
-                            "buttons": [{ "label": "Zakoland", "url": "https://zakoland.pl" }]
+                            "buttons": [
+                                { "label": "Zakoland", "url": crate::ui::WEBSITE },
+                                { "label": "Dołącz na Discorda", "url": crate::ui::DISCORD }
+                            ]
                         }
                     },
                     "nonce": Uuid::new_v4().to_string(),
