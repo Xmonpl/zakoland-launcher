@@ -1,12 +1,17 @@
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
+type IpcStream = std::os::unix::net::UnixStream;
+/// Na Windowsie Discord wystawia nazwany potok — otwiera się go jak zwykły plik.
+#[cfg(windows)]
+type IpcStream = std::fs::File;
+
+/// Nazwa obrazka z Discord Developer Portal → Zakoland.pl → Rich Presence → Art Assets.
+const LOGO: &str = "zakoland-logo-640";
 
 pub fn spawn_discord_presence(
     application_id: String,
@@ -26,43 +31,47 @@ pub fn spawn_discord_presence(
 }
 
 #[cfg(unix)]
-fn connect_discord_ipc(application_id: &str) -> Option<UnixStream> {
+fn open_ipc_streams() -> impl Iterator<Item = IpcStream> {
     let mut dirs = Vec::new();
     for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
         if let Ok(val) = std::env::var(var) {
             if !val.is_empty() {
-                dirs.push(PathBuf::from(val));
+                dirs.push(std::path::PathBuf::from(val));
             }
         }
     }
-    dirs.push(PathBuf::from("/tmp"));
-
-    for dir in dirs {
-        for i in 0..10 {
-            let sock_path = dir.join(format!("discord-ipc-{i}"));
-            if !sock_path.exists() {
-                continue;
-            }
-            if let Ok(mut stream) = UnixStream::connect(&sock_path) {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                let handshake = serde_json::json!({
-                    "v": 1,
-                    "client_id": application_id,
-                });
-                if send_ipc_frame(&mut stream, 0, &handshake).is_ok()
-                    && read_ipc_frame(&mut stream).is_ok()
-                {
-                    return Some(stream);
-                }
-            }
-        }
-    }
-    None
+    dirs.push(std::path::PathBuf::from("/tmp"));
+    dirs.into_iter()
+        .flat_map(|dir| (0..10).map(move |i| dir.join(format!("discord-ipc-{i}"))))
+        .filter_map(|path| {
+            let stream = IpcStream::connect(path).ok()?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            Some(stream)
+        })
 }
 
-#[cfg(unix)]
-fn send_ipc_frame(stream: &mut UnixStream, opcode: u32, payload: &serde_json::Value) -> std::io::Result<()> {
+#[cfg(windows)]
+fn open_ipc_streams() -> impl Iterator<Item = IpcStream> {
+    (0..10).filter_map(|i| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!(r"\\.\pipe\discord-ipc-{i}"))
+            .ok()
+    })
+}
+
+fn connect_discord_ipc(application_id: &str) -> Option<IpcStream> {
+    let handshake = serde_json::json!({ "v": 1, "client_id": application_id });
+    open_ipc_streams().find_map(|mut stream| {
+        send_ipc_frame(&mut stream, 0, &handshake).ok()?;
+        read_ipc_frame(&mut stream).ok()?;
+        Some(stream)
+    })
+}
+
+fn send_ipc_frame(stream: &mut (impl Read + Write), opcode: u32, payload: &serde_json::Value) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(payload)?;
     let len = bytes.len() as u32;
     stream.write_all(&opcode.to_le_bytes())?;
@@ -71,8 +80,7 @@ fn send_ipc_frame(stream: &mut UnixStream, opcode: u32, payload: &serde_json::Va
     stream.flush()
 }
 
-#[cfg(unix)]
-fn read_ipc_frame(stream: &mut UnixStream) -> std::io::Result<(u32, Vec<u8>)> {
+fn read_ipc_frame(stream: &mut (impl Read + Write)) -> std::io::Result<(u32, Vec<u8>)> {
     let mut header = [0u8; 8];
     stream.read_exact(&mut header)?;
     let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -85,14 +93,13 @@ fn read_ipc_frame(stream: &mut UnixStream) -> std::io::Result<(u32, Vec<u8>)> {
     Ok((opcode, buf))
 }
 
-#[cfg(unix)]
 fn run_presence_loop(application_id: &str, pid: u32, server: &str, running: &Arc<AtomicBool>) {
     let started_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let state_str: String = server.chars().take(128).collect();
-    let mut rpc: Option<UnixStream> = None;
+    let mut rpc: Option<IpcStream> = None;
     let mut next_attempt = Instant::now();
     let mut next_update = Instant::now();
 
@@ -114,6 +121,7 @@ fn run_presence_loop(application_id: &str, pid: u32, server: &str, running: &Arc
                         "activity": {
                             "details": "Gra na serwerze Zakoland",
                             "state": state_str,
+                            "assets": { "large_image": LOGO, "large_text": "Zakoland" },
                             "timestamps": { "start": started_ms },
                             "buttons": [{ "label": "Zakoland", "url": "https://zakoland.pl" }]
                         }
@@ -142,12 +150,5 @@ fn run_presence_loop(application_id: &str, pid: u32, server: &str, running: &Arc
             "nonce": Uuid::new_v4().to_string(),
         });
         let _ = send_ipc_frame(&mut stream, 1, &clear_payload);
-    }
-}
-
-#[cfg(not(unix))]
-fn run_presence_loop(_application_id: &str, _pid: u32, _server: &str, running: &Arc<AtomicBool>) {
-    while running.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_secs(2));
     }
 }
