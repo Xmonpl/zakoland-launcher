@@ -164,6 +164,20 @@ pub fn is_service_unreachable(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ServiceUnreachable>().is_some()
 }
 
+/// ureq gives the first address only half of the connect limit. With 5 s that was 2.5 s, too little for a
+/// tunnel that drops the first packets (Cloudflare WARP), so the login failed although Microsoft was up.
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+}
+
+/// The player sees a short message; the log keeps the real reason.
+fn log_cause(stage: &str, err: &ureq::Error) {
+    crate::diagnostics::record_failure(&format!("{stage}: {err}"));
+}
+
 fn unreachable_err(stage: &str) -> anyhow::Error {
     ServiceUnreachable(format!("{stage}: nie udało się połączyć z usługą. Spróbuj ponownie.")).into()
 }
@@ -288,10 +302,7 @@ fn handle_xbl_response(
 }
 
 fn post_form_json(stage: &str, url: &str, pairs: &[(&str, &str)]) -> Result<serde_json::Value> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .build();
+    let agent = agent();
     let resp = agent.post(url).send_form(pairs);
     match resp {
         Ok(r) => {
@@ -305,7 +316,10 @@ fn post_form_json(stage: &str, url: &str, pairs: &[(&str, &str)]) -> Result<serd
             handle_xbl_response(stage, status, &data, false)?;
             Ok(data)
         }
-        Err(_) => Err(unreachable_err(stage)),
+        Err(e) => {
+            log_cause(stage, &e);
+            Err(unreachable_err(stage))
+        }
     }
 }
 
@@ -315,10 +329,7 @@ fn post_json(
     payload: &serde_json::Value,
     extra_headers: &[(&str, &str)],
 ) -> Result<serde_json::Value> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .build();
+    let agent = agent();
     let mut req = agent.post(url).set("Content-Type", "application/json");
     for &(k, v) in extra_headers {
         req = req.set(k, v);
@@ -335,15 +346,15 @@ fn post_json(
             handle_xbl_response(stage, status, &data, false)?;
             Ok(data)
         }
-        Err(_) => Err(unreachable_err(stage)),
+        Err(e) => {
+            log_cause(stage, &e);
+            Err(unreachable_err(stage))
+        }
     }
 }
 
 fn get_json(stage: &str, url: &str, bearer: &str) -> Result<serde_json::Value> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .build();
+    let agent = agent();
     let req = agent
         .get(url)
         .set("Authorization", &format!("Bearer {bearer}"));
@@ -359,7 +370,10 @@ fn get_json(stage: &str, url: &str, bearer: &str) -> Result<serde_json::Value> {
             handle_xbl_response(stage, status, &data, true)?;
             Ok(data)
         }
-        Err(_) => Err(unreachable_err(stage)),
+        Err(e) => {
+            log_cause(stage, &e);
+            Err(unreachable_err(stage))
+        }
     }
 }
 
@@ -533,10 +547,7 @@ pub fn complete_device_login(access_token: &str, refresh_token: &str) -> Result<
 
 pub fn begin_device_login() -> Result<DeviceCode> {
     let started = Instant::now();
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build();
+    let agent = agent();
     let resp = agent
         .post(DEVICE_URL)
         .send_form(&[
@@ -544,7 +555,8 @@ pub fn begin_device_login() -> Result<DeviceCode> {
             ("scope", SCOPE),
             ("response_type", "device_code"),
         ])
-        .map_err(|_| {
+        .map_err(|e| {
+            log_cause("Kod Microsoft", &e);
             auth_err("Nie udało się pobrać kodu Microsoft. Sprawdź połączenie i spróbuj ponownie.")
         })?;
     let data: serde_json::Value = resp.into_json().map_err(|_| {
@@ -611,10 +623,7 @@ pub fn wait_for_authorization(
     cancelled: &Arc<AtomicBool>,
 ) -> Result<Option<(String, String)>> {
     let mut interval = device.interval;
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build();
+    let agent = agent();
 
     while !cancelled.load(Ordering::SeqCst) {
         let now = Instant::now();

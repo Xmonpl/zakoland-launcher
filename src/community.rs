@@ -86,7 +86,7 @@ pub fn directory() -> Option<Directory> {
     (feed.configured != Some(false)).then(|| feed.partners())
 }
 
-fn avatar_url(url: &str) -> bool {
+pub(crate) fn avatar_url(url: &str) -> bool {
     url.starts_with("https://static-cdn.jtvnw.net/jtv_user_pictures/")
         || url.starts_with("https://static-cdn.jtvnw.net/user-default-pictures-uv/")
 }

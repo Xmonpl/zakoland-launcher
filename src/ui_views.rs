@@ -2403,16 +2403,19 @@ impl ZakolandApp {
 
     fn view_creator_modal(&self, prompt: &crate::creators::Prompt, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().id("creators").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2();
-        for (index, creator) in prompt.choices.iter().enumerate() {
+        let found = prompt.found();
+        if found.is_empty() {
+            list = list.child(div().py_8().text_center().text_sm().text_color(rgb(MUTED))
+                .child("Nie ma takiego twórcy na liście. Popraw nazwę albo pomiń ten krok."));
+        }
+        for creator in found {
             let slug = creator.slug.clone();
-            let initial = creator.name.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
             list = list.child(
-                div().id(("creator", index)).flex_shrink_0().flex().items_center().gap_3().p_3()
+                div().id(SharedString::from(format!("creator-{slug}"))).flex_shrink_0().flex().items_center().gap_3().p_3()
                     .rounded(px(12.0)).bg(alpha(0xffffff, 0x0b)).cursor_pointer()
                     .hover(|s| s.bg(alpha(GOLD, 0x24)))
-                    .child(div().size(px(36.0)).rounded_full().bg(alpha(GOLD, 0x20)).text_color(rgb(GOLD))
-                        .flex().items_center().justify_center().font_weight(FontWeight::BOLD).child(initial))
-                    .child(div().flex_1().text_color(rgb(TEXT)).child(creator.name.clone()))
+                    .child(self.stream_avatar(&creator.name, creator.avatar.as_ref()))
+                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(TEXT)).child(creator.name.clone()))
                     .child(div().text_sm().text_color(rgb(GOLD)).child("Wybierz"))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.answer_creator(Some(slug.clone()));
@@ -2420,7 +2423,7 @@ impl ZakolandApp {
                     })),
             );
         }
-        let dialog = panel().w(px(540.0)).h(px(500.0)).p_6().flex().flex_col().gap_4()
+        let dialog = panel().w(px(540.0)).h(px(580.0)).p_6().flex().flex_col().gap_4()
             .child(div().flex().items_center().justify_between()
                 .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("Od kogo do nas trafiasz?"))
                 .child(icon_button("creator-close", Icon::Close, 36.0).on_click(cx.listener(|app, _, _, cx| {
@@ -2429,8 +2432,13 @@ impl ZakolandApp {
                 }))))
             .child(div().text_sm().text_color(rgb(MUTED))
                 .child("Wybór jest stały dla tego konta Minecraft. W sklepie podpowiemy Ci kod rabatowy twórcy, jeśli jest dostępny."))
+            .child(div().flex_shrink_0().h(px(42.0)).px_3().flex().items_center().overflow_hidden()
+                .rounded(px(11.0)).bg(alpha(0xffffff, 0x0a)).border_1().border_color(alpha(GOLD, 0xc0)).text_sm()
+                .child(div().text_color(rgb(TEXT)).child(prompt.search.clone()))
+                .child(div().w(px(2.0)).h(px(18.0)).ml(px(1.0)).bg(rgb(GOLD)))
+                .when(prompt.search.is_empty(), |el| el.child(div().ml_1().text_color(rgb(DIM)).child("Szukaj twórcy…"))))
             .child(list)
-            .child(ghost_button("creator-skip", None, "Pomiń").on_click(cx.listener(|app, _, _, cx| {
+            .child(ghost_button("creator-skip", None, "Pomiń, nikt mnie nie polecił").on_click(cx.listener(|app, _, _, cx| {
                 app.answer_creator(Some(String::new()));
                 cx.notify();
             })));
@@ -3122,7 +3130,7 @@ impl Render for ZakolandApp {
             .id("root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
-                if app.offline_key(&ev.keystroke, cx) || app.shop_key(&ev.keystroke, cx) {
+                if app.offline_key(&ev.keystroke, cx) || app.creator_key(&ev.keystroke, cx) || app.shop_key(&ev.keystroke, cx) {
                     cx.notify();
                     return;
                 }

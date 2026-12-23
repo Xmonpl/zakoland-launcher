@@ -677,6 +677,7 @@ impl ZakolandApp {
         let mut changed = false;
         let mut trigger_play = false;
         let mut rebuild_thumbs = false;
+        let mut creator_avatars = Vec::new();
         let mut refresh_stream_images = false;
         let mut check_notifications = false;
         let mut shop_events = Vec::new();
@@ -693,7 +694,9 @@ impl ZakolandApp {
                                     channel.preview = old.preview.clone();
                                 }
                             }
-                            self.stream_avatars.retain(|url, _| feed.avatars().any(|current| current == url));
+                            let prompt = self.creator_prompt.as_ref();
+                            self.stream_avatars.retain(|url, _| feed.avatars().any(|current| current == url)
+                                || prompt.is_some_and(|p| p.choices.iter().any(|c| c.avatar.as_ref() == Some(url))));
                             self.channels = feed;
                             refresh_stream_images = true;
                         }
@@ -751,6 +754,7 @@ impl ZakolandApp {
                         }
                     }
                     UiEvent::CreatorPrompt(prompt) => {
+                        creator_avatars = prompt.choices.iter().filter_map(|c| c.avatar.clone()).collect();
                         self.creator_prompt = Some(prompt);
                         self.status_text = "Wybierz twórcę lub pomiń ten krok.".into();
                     }
@@ -986,6 +990,7 @@ impl ZakolandApp {
         }
         for event in shop_events { self.on_shop_event(event, cx); }
         if refresh_stream_images { self.load_stream_previews(); }
+        if !creator_avatars.is_empty() { self.load_avatars(creator_avatars); }
         if changed { self.sync_autoplay(cx); }
         if rebuild_thumbs {
             self.rebuild_thumb_map();
@@ -1183,6 +1188,25 @@ impl ZakolandApp {
         self.status_text = "Logowanie przerwane. Możesz spróbować ponownie.".to_string();
     }
 
+    /// Typing anywhere in the creator window goes to its search field.
+    pub fn creator_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = &mut self.creator_prompt else { return false };
+        let command = ks.modifiers.platform || ks.modifiers.control;
+        let typed = match ks.key.as_str() {
+            "escape" => return false,
+            "backspace" => {
+                prompt.search.pop();
+                String::new()
+            }
+            "v" if command => cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(),
+            _ if command => return false,
+            _ => ks.key_char.clone().unwrap_or_default(),
+        };
+        let free = 40usize.saturating_sub(prompt.search.chars().count());
+        prompt.search.extend(typed.chars().filter(|c| !c.is_control()).take(free));
+        true
+    }
+
     pub fn answer_creator(&mut self, choice: Option<String>) {
         let Some(prompt) = self.creator_prompt.take() else { return };
         if let Some(slug) = choice {
@@ -1247,7 +1271,7 @@ impl ZakolandApp {
                     let choices = crate::creators::fetch(WEBSITE);
                     if !choices.is_empty() {
                         let (reply, answer) = std::sync::mpsc::channel();
-                        let prompt = crate::creators::Prompt { uuid, choices, reply };
+                        let prompt = crate::creators::Prompt { uuid, choices, reply, search: String::new() };
                         if tx.send(UiEvent::CreatorPrompt(prompt)).is_err() {
                             return Ok(None);
                         }
@@ -1444,14 +1468,13 @@ impl ZakolandApp {
         self.request_thumbs();
     }
 
-    fn load_stream_previews(&mut self) {
-        if self.tab != NavTab::Streams { return; }
+    fn load_avatars(&mut self, urls: Vec<String>) {
         // A pending entry prevents duplicate requests during refresh and tab changes.
         let mut missing = Vec::new();
-        for url in self.channels.avatars() {
-            if !self.stream_avatars.contains_key(url) {
+        for url in urls {
+            if crate::community::avatar_url(&url) && !self.stream_avatars.contains_key(&url) {
                 self.stream_avatars.insert(url.clone(), None);
-                missing.push(url.clone());
+                missing.push(url);
             }
         }
         if !missing.is_empty() {
@@ -1463,6 +1486,11 @@ impl ZakolandApp {
                 }
             });
         }
+    }
+
+    fn load_stream_previews(&mut self) {
+        if self.tab != NavTab::Streams { return; }
+        self.load_avatars(self.channels.avatars().cloned().collect());
         if self.channels.live.is_empty() { return; }
         let tx = self.tx.clone();
         let logins: Vec<_> = self.channels.live.iter().map(|s| s.login.clone()).collect();
