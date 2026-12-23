@@ -327,7 +327,9 @@ impl ZakolandApp {
 
     // ------------------------------------------------------------- top bar
 
-    fn view_topbar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn view_topbar(&self, width: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
+        // six tabs, a long nick and the window buttons need about 1250 px; below it the extras go
+        let roomy = width >= px(1250.);
         let anim = self.anim_on();
 
         let brand = div()
@@ -336,13 +338,13 @@ impl ZakolandApp {
             .items_center()
             .gap_3()
             .child(img(logo()).w(px(logo_w(40.0))).h(px(40.0)).object_fit(ObjectFit::Contain))
-            .child(
+            .when(roomy, |brand| brand.child(
                 div()
                     .flex()
                     .flex_col()
                     .child(div().text_size(px(16.0)).line_height(px(18.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(TEXT)).child("ZAKOLAND"))
                     .child(div().text_size(px(10.0)).line_height(px(14.0)).font_weight(FontWeight::BOLD).text_color(rgb(GOLD)).child("SEZON 1 · ROLEPLAY")),
-            );
+            ));
 
         // Tabs with a sliding highlight.
         let cur = tab_index(self.tab) as f32;
@@ -471,7 +473,7 @@ impl ZakolandApp {
             )
             .child(icon(if self.signed_in() { Icon::ChevronDown } else { Icon::LogOut }, 14.0, rgb(MUTED)));
 
-        let mut right = div().flex().flex_row().items_center().gap_2().child(server_chip).child(account);
+        let mut right = div().flex().flex_row().items_center().gap_2().when(roomy, |right| right.child(server_chip)).child(account);
         #[cfg(not(target_os = "macos"))]
         {
             right = right.child(div().w(px(8.0))).child(self.window_controls());
@@ -500,7 +502,7 @@ impl ZakolandApp {
             // Przeciąganie okna tylko na pustych polach paska. GPUI (Windows) bierze pierwszy pasujący obszar
             // sterowania w kolejności rysowania, a rodzic rysuje się przed dziećmi — obszar „Drag” na całym pasku
             // przykrywał przyciski minimalizuj/maksymalizuj/zamknij i nie dało się ich kliknąć.
-            .child(drag_area("drag-brand").w(px(190.0)).flex_shrink_0().child(brand))
+            .child(drag_area("drag-brand").w(px(if roomy { 190.0 } else { 50.0 })).flex_shrink_0().child(brand))
             .child(
                 div()
                     .flex_1()
@@ -3175,7 +3177,7 @@ impl Render for ZakolandApp {
         // A full-screen launcher with a stream on shows nothing but the stream.
         root = match &self.player {
             Some(player) if window.is_fullscreen() => root.child(div().absolute().inset_0().child(player.clone())),
-            _ => root.child(self.view_topbar(cx)).child(content),
+            _ => root.child(self.view_topbar(window.viewport_size().width, cx)).child(content),
         };
 
         if self.account_menu_open && self.signed_in() {
