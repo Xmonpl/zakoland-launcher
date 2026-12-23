@@ -126,16 +126,28 @@ pub fn preview(login: &str) -> Option<std::sync::Arc<gpui::Image>> {
     Some(std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes)))
 }
 
-pub fn whitelist(api: &str, profile: &MinecraftProfile) -> Option<u64> {
-    let auth = match &profile.offline {
+/// Proof of the account for the Zakoland API.
+pub(crate) fn authorization(profile: &MinecraftProfile) -> String {
+    match &profile.offline {
         Some(c) => format!("Offline {}", c.panel_code),
         None => format!("Bearer {}", profile.access_token),
-    };
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Membership {
+    pub entry: u64,
+    /// Missing until the game server has reported this account's points.
+    pub exp: Option<u64>,
+}
+
+pub fn membership(api: &str, profile: &MinecraftProfile) -> Option<Membership> {
+    let auth = authorization(profile);
     let agent = api_agent(12);
     let response = crate::shield::send(|| agent.post(&format!("{api}/api/v1/whitelist"))
         .set("Authorization", &auth)
         .send_json(serde_json::json!({"name": profile.name}))).ok()?;
-    response.into_json::<serde_json::Value>().ok()?["entry"].as_u64()
+    response.into_json().ok()
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ const MONO: &str = "monospace";
 
 const TOPBAR_H: f32 = 64.0;
 const TAB_W: f32 = 96.0;
-const TABS: [NavTab; 5] = [NavTab::Home, NavTab::Screenshots, NavTab::Mods, NavTab::Streams, NavTab::Settings];
+const TABS: [NavTab; 6] = [NavTab::Home, NavTab::Screenshots, NavTab::Mods, NavTab::Streams, NavTab::Shop, NavTab::Settings];
 
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_INSET: f32 = 78.0;
@@ -66,6 +66,7 @@ fn nav_icon(t: NavTab) -> Icon {
         NavTab::Screenshots => Icon::Images,
         NavTab::Mods => Icon::Wrench,
         NavTab::Streams => Icon::Play,
+        NavTab::Shop => Icon::Cart,
         NavTab::Settings => Icon::Settings,
     }
 }
@@ -192,12 +193,27 @@ impl ZakolandApp {
         }
     }
 
+    /// EXP points of the signed-in account, once the API has told them.
+    pub(crate) fn exp_label(&self) -> Option<String> {
+        let (id, exp) = self.account_exp.as_ref()?;
+        (&self.account.profile.as_ref()?.id == id).then(|| format!("{exp} pkt EXP"))
+    }
+
     fn signed_in(&self) -> bool {
         self.account.profile.is_some()
     }
 
     fn avatar(&self, d: f32) -> AnyElement {
         let name = self.account.profile.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+        if let (Some(head), true) = (&self.portrait_head, self.signed_in()) {
+            return div()
+                .size(px(d))
+                .rounded(px(d * 0.26))
+                .flex_shrink_0()
+                .bg(alpha(0xffffff, 0x14))
+                .child(img(head.clone()).size_full().rounded(px(d * 0.26)))
+                .into_any_element();
+        }
         match (&self.account_face, self.signed_in()) {
             (Some(face), true) => img(face.clone())
                 .w(px(d))
@@ -451,7 +467,7 @@ impl ZakolandApp {
                     .flex()
                     .flex_col()
                     .child(div().text_size(px(13.0)).line_height(px(16.0)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(name))
-                    .child(div().text_size(px(10.0)).line_height(px(13.0)).text_color(rgb(MUTED)).child(self.account_label())),
+                    .child(div().text_size(px(10.0)).line_height(px(13.0)).text_color(rgb(MUTED)).child(self.exp_label().unwrap_or_else(|| self.account_label().to_string()))),
             )
             .child(icon(if self.signed_in() { Icon::ChevronDown } else { Icon::LogOut }, 14.0, rgb(MUTED)));
 
@@ -583,7 +599,8 @@ impl ZakolandApp {
                                     .flex()
                                     .flex_col()
                                     .child(div().text_base().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(name))
-                                    .child(div().flex().flex_row().items_center().gap_1().child(icon(Icon::Check, 11.0, rgb(GREEN))).child(div().text_xs().text_color(rgb(0xc9f2d6)).child(self.account_label()))),
+                                    .child(div().flex().flex_row().items_center().gap_1().child(icon(Icon::Check, 11.0, rgb(GREEN))).child(div().text_xs().text_color(rgb(0xc9f2d6)).child(self.account_label())))
+                                    .children(self.exp_label().map(|exp| div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(GOLD)).child(exp))),
                             ),
                     ),
             )
@@ -602,6 +619,7 @@ impl ZakolandApp {
                 app.account.logout(&cid);
                 app.session_deferred = false;
                 app.account_face = None;
+                app.shop = Default::default();
                 app.account_menu_open = false;
                 app.status_text = "Wylogowano.".to_string();
                 cx.notify();
@@ -2377,7 +2395,7 @@ impl ZakolandApp {
 
     // ------------------------------------------------------------- overlays
 
-    fn scrim(&self) -> Div {
+    pub(crate) fn scrim(&self) -> Div {
         fill().occlude().flex().items_center().justify_center().bg(alpha(0x0c0907, 0xd0))
     }
 
@@ -2933,7 +2951,7 @@ impl ZakolandApp {
                     .bg(alpha(GOLD, 0x20))
                     .child(icon(Icon::Info, 16.0, rgb(GOLD))),
             )
-            .child(div().flex_1().pt(px(5.0)).text_sm().line_height(px(20.0)).text_color(rgb(0xf3eefc)).child(notice.to_string()))
+            .child(div().flex_1().min_w_0().pt(px(5.0)).text_sm().line_height(px(20.0)).text_color(rgb(0xf3eefc)).child(notice.to_string()))
             .child(
                 div()
                     .id("btn-dismiss-notice")
@@ -3005,7 +3023,7 @@ impl ZakolandApp {
     }
 }
 
-fn page_header(anim: bool, g: u64, eyebrow_text: &'static str, title: &'static str, sub: &str) -> AnyElement {
+pub(crate) fn page_header(anim: bool, g: u64, eyebrow_text: &'static str, title: &'static str, sub: &str) -> AnyElement {
     reveal(
         anim,
         div()
@@ -3041,6 +3059,7 @@ impl Render for ZakolandApp {
                     NavTab::Screenshots => self.view_screenshots(width, cx),
                     NavTab::Mods => self.view_custom_mods(cx),
                     NavTab::Streams => self.view_streams(width, window.viewport_size().height.into(), cx),
+                    NavTab::Shop => self.view_shop(cx),
                     _ => self.view_settings(cx),
                 };
                 div()
@@ -3101,7 +3120,7 @@ impl Render for ZakolandApp {
             .id("root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
-                if app.offline_key(&ev.keystroke, cx) {
+                if app.offline_key(&ev.keystroke, cx) || app.shop_key(&ev.keystroke, cx) {
                     cx.notify();
                     return;
                 }
@@ -3182,6 +3201,8 @@ impl Render for ZakolandApp {
             root = root.child(self.view_changelog_modal(cx));
         } else if self.custom_mod_modal_open {
             root = root.child(self.view_custom_mod_modal(cx));
+        } else if let Some(purchase) = self.view_purchase(cx) {
+            root = root.child(purchase);
         }
         if self.splash_until.is_some() && anim {
             root = root.child(self.view_splash());

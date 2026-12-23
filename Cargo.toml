@@ -1,6 +1,6 @@
 [package]
 name = "zakoland-launcher"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 description = "Zakoland Minecraft Roleplay Launcher (GPUI Edition)"
 
@@ -70,9 +70,18 @@ features = [
     "Graphics_DirectX_Direct3D11",
     "Media_Core",
     "Media_Playback",
+    "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
     "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
 ]
+
+# Okno płatności (src/payment.rs): systemowy WebView.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+wry = { version = "=0.53.5", default-features = false }

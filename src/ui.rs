@@ -29,6 +29,7 @@ pub enum NavTab {
     Screenshots,
     Mods,
     Streams,
+    Shop,
     Settings,
 }
 
@@ -39,6 +40,7 @@ impl NavTab {
             NavTab::Screenshots => "Zrzuty ekranu",
             NavTab::Mods => "Mody",
             NavTab::Streams => "Streamy",
+            NavTab::Shop => "Sklep",
             NavTab::Settings => "Ustawienia",
         }
     }
@@ -49,6 +51,7 @@ impl NavTab {
             NavTab::Screenshots => "Zrzuty",
             NavTab::Mods => "Mody",
             NavTab::Streams => "Streamy",
+            NavTab::Shop => "Sklep",
             NavTab::Settings => "Ustawienia",
         }
     }
@@ -59,7 +62,8 @@ pub enum UiEvent {
     Live(Option<crate::community::Directory>),
     StreamPreview(String, Arc<Image>),
     StreamAvatar(String, Option<Arc<Image>>),
-    Whitelist(String, u64),
+    Membership(String, crate::community::Membership),
+    Shop(crate::shop::ShopEvent),
     CreatorPrompt(crate::creators::Prompt),
     OfflineChecked(u64, Result<MinecraftProfile, String>),
     Status(String),
@@ -156,6 +160,10 @@ pub struct ZakolandApp {
     pub hero_ticks: u64,
     portrait_source: Option<(PathBuf, bool)>,
     pub portrait: Option<Arc<Image>>,
+    pub portrait_head: Option<Arc<Image>>,
+    /// Profile id and its EXP points.
+    pub account_exp: Option<(String, u64)>,
+    pub shop: crate::shop::ShopState,
     pub splash_until: Option<Instant>,
     pub notice_text: Option<String>,
     pub busy: bool,
@@ -254,6 +262,7 @@ impl ZakolandApp {
         let start_tab = match std::env::var("ZAKOLAND_START_TAB").as_deref() {
             Ok("mods") => NavTab::Mods,
             Ok("streams") => NavTab::Streams,
+            Ok("shop") => NavTab::Shop,
             _ => NavTab::Home,
         };
         let preview_mods = if std::env::var("ZAKOLAND_START_TAB").as_deref() == Ok("mods") {
@@ -380,6 +389,9 @@ impl ZakolandApp {
             hero_ticks: 0,
             portrait_source: None,
             portrait: None,
+            portrait_head: None,
+            account_exp: None,
+            shop: Default::default(),
             splash_until: None,
             notice_text: None,
             busy: false,
@@ -502,12 +514,16 @@ impl ZakolandApp {
                 let should_continue = this.update(cx, |app, cx| {
                     app.drain_events(cx);
                     app.tick_ui(cx);
+                    app.quote_when_still();
                     if tick_count % 10 == 0 && app.opens_at != 0 {
                         if crate::community::remaining(app.opens_at) == 0 { app.opens_at = 0; }
                         cx.notify();
                     }
                     if tick_count % 20 == 0 {
                         app.check_running_game(cx);
+                    }
+                    if tick_count % 50 == 0 {
+                        app.poll_order();
                     }
                     if tick_count % 300 == 0 {
                         app.refresh_services();
@@ -523,19 +539,19 @@ impl ZakolandApp {
         app
     }
 
-    fn check_whitelist(&self) {
+    fn check_membership(&self) {
         let Some(profile) = self.account.profile.clone() else { return };
         let api = crate::custom_mods::extract_api_base(&self.services.manifest_url);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if let Some(entry) = crate::community::whitelist(&api, &profile) {
-                let _ = tx.send(UiEvent::Whitelist(profile.id, entry));
+            if let Some(membership) = crate::community::membership(&api, &profile) {
+                let _ = tx.send(UiEvent::Membership(profile.id, membership));
             }
         });
     }
 
     pub fn refresh_services(&self) {
-        self.check_whitelist();
+        self.check_membership();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             if let Some(end) = crate::community::opening() {
@@ -663,6 +679,7 @@ impl ZakolandApp {
         let mut rebuild_thumbs = false;
         let mut refresh_stream_images = false;
         let mut check_notifications = false;
+        let mut shop_events = Vec::new();
         if let Ok(rx) = self.rx.lock() {
             while let Ok(ev) = rx.try_recv() {
                 changed = true;
@@ -695,7 +712,11 @@ impl ZakolandApp {
                             s.preview = Some(image);
                         }
                     }
-                    UiEvent::Whitelist(id, entry) => {
+                    UiEvent::Shop(event) => shop_events.push(event),
+                    UiEvent::Membership(id, crate::community::Membership { entry, exp }) => {
+                        if let Some(exp) = exp {
+                            self.account_exp = Some((id.clone(), exp));
+                        }
                         if let Some(profile) = self.account.profile.as_ref().filter(|p| p.id == id && entry > 0) {
                             let path = self.base.join(format!("whitelist-{}.txt", crate::microsoft::offline_uuid(&id)));
                             let value = entry.to_string();
@@ -963,13 +984,15 @@ impl ZakolandApp {
                 }
             }
         }
+        for event in shop_events { self.on_shop_event(event, cx); }
         if refresh_stream_images { self.load_stream_previews(); }
         if changed { self.sync_autoplay(cx); }
         if rebuild_thumbs {
             self.rebuild_thumb_map();
         }
         if check_notifications {
-            self.check_whitelist();
+            if self.tab == NavTab::Shop { self.load_shop(); }
+            self.check_membership();
             self.check_mod_notifications();
         }
         if trigger_play {
@@ -1496,6 +1519,7 @@ impl ZakolandApp {
             self.nav_gen += 1;
             self.lightbox = None;
             self.player = None;
+            if tab == NavTab::Shop { self.load_shop(); }
             if tab == NavTab::Screenshots {
                 self.reload_screenshots();
             }
@@ -1509,9 +1533,10 @@ impl ZakolandApp {
             .and_then(|p| crate::visuals::portrait_path(&self.game_root, &p.id))
             .map(|path| (path, self.running_game.is_some()));
         if source != self.portrait_source {
-            self.portrait = source.as_ref()
-                .and_then(|(path, _)| crate::visuals::read_portrait(path))
-                .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+            let png = source.as_ref().and_then(|(path, _)| crate::visuals::read_portrait(path));
+            let image = |png| Arc::new(Image::from_bytes(ImageFormat::Png, png));
+            self.portrait_head = png.as_deref().and_then(crate::visuals::portrait_head).map(image);
+            self.portrait = png.map(image);
             self.portrait_source = source;
             cx.notify();
         }

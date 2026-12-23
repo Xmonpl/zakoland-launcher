@@ -158,6 +158,17 @@ pub fn read_portrait(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The character's head cut out of the portrait. The mod always renders the same pose: soles at y 582,
+/// head from y 76 to 202, centred at x 192; the margin leaves room for hair and hats.
+pub fn portrait_head(png: &[u8]) -> Option<Vec<u8>> {
+    let head = image::load_from_memory_with_format(png, ImageFormat::Png).ok()?
+        .crop_imm(112, 56, 160, 160)
+        .resize(96, 96, FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    head.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
 #[test]
 fn portraits_are_scoped_to_the_launch_profile() {
     let root = Path::new("instance");
@@ -177,6 +188,7 @@ fn portrait_requires_a_complete_png_with_expected_dimensions() {
     assert!(read_portrait(&path).is_none());
     image::RgbaImage::new(384, 640).save(&path).unwrap();
     let bytes = read_portrait(&path).unwrap();
+    assert_eq!(imagesize::blob_size(&portrait_head(&bytes).unwrap()).unwrap(), imagesize::ImageSize { width: 96, height: 96 });
     std::fs::write(&path, &bytes[..40]).unwrap();
     assert!(read_portrait(&path).is_none());
 }

@@ -152,7 +152,7 @@ pub fn ack_notifications(api_base: &str, access_token: &str, ids: &[String]) -> 
 }
 
 /// The API's own message for a rejected request (e.g. "Zaloguj się…"), instead of a bare HTTP status.
-fn api_error(err: ureq::Error, fallback: &str) -> anyhow::Error {
+pub(crate) fn api_error(err: ureq::Error, fallback: &str) -> anyhow::Error {
     if crate::shield::is_blocked(&err) {
         return crate::shield::explain(err);
     }

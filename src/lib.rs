@@ -29,6 +29,8 @@ pub mod ui_views;
 pub mod visuals;
 pub mod winpath;
 mod emotes;
+mod payment;
+mod shop;
 mod stream_player;
 mod twitch_chat;
 mod video;

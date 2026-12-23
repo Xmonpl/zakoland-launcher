@@ -50,6 +50,7 @@ pub enum Icon {
     Pause,
     Volume,
     VolumeOff,
+    Cart,
 }
 
 impl Icon {
@@ -94,6 +95,7 @@ impl Icon {
             Icon::Pause => "icons/pause.svg",
             Icon::Volume => "icons/volume.svg",
             Icon::VolumeOff => "icons/volume-off.svg",
+            Icon::Cart => "icons/cart.svg",
         }
     }
 }
@@ -140,6 +142,7 @@ fn body(name: &str) -> Option<(bool, &'static str)> {
         "pause" => (true, r#"<rect x="6" y="4" width="4.5" height="16" rx="1"/><rect x="13.5" y="4" width="4.5" height="16" rx="1"/>"#),
         "volume" => (false, r#"<path d="M11 5 6.5 9H3v6h3.5L11 19Z"/><path d="M15 9a4.2 4.2 0 0 1 0 6"/><path d="M18 6a8.5 8.5 0 0 1 0 12"/>"#),
         "volume-off" => (false, r#"<path d="M11 5 6.5 9H3v6h3.5L11 19Z"/><path d="m16 9.5 5 5"/><path d="m21 9.5-5 5"/>"#),
+        "cart" => (false, r#"<path d="M2 3h3l2.6 12.4a1.5 1.5 0 0 0 1.5 1.2h8.8a1.5 1.5 0 0 0 1.5-1.2L21 7H6"/><circle cx="9.5" cy="20.5" r="1"/><circle cx="17.5" cy="20.5" r="1"/>"#),
         _ => return None,
     })
 }
@@ -169,5 +172,5 @@ const ICON_NAMES: &[&str] = &[
     "home", "users", "shirt", "images", "settings", "play", "discord", "globe", "wrench", "folder", "refresh", "logout",
     "chevron-down", "chevron-left", "chevron-right", "close", "minus", "square", "copy", "external", "file-text", "upload",
     "check", "lock", "sparkles", "cpu", "download", "server", "camera", "zap", "user", "info", "maximize", "crown", "sliders", "plus",
-    "pause", "volume", "volume-off",
+    "pause", "volume", "volume-off", "cart",
 ];
