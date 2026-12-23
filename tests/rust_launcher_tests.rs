@@ -16,7 +16,7 @@ use zakoland_launcher::version::VERSION;
 
 #[test]
 fn test_version_and_semver() {
-    assert_eq!(VERSION, "0.11.1");
+    assert_eq!(VERSION, "0.12.0");
     assert_eq!(version_tuple("0.8.3").unwrap(), (0, 8, 3));
     assert_eq!(version_tuple("v1.2.3").unwrap(), (1, 2, 3));
     assert!(version_tuple("01.2.3").is_err());
@@ -52,18 +52,26 @@ fn test_settings_roundtrip_and_memory_limits() {
     let def = load_settings(tmp.path());
     assert!(def.animations);
     assert!(def.minimize_on_play);
+    assert!(!def.stream_autoplay);
 
+    std::fs::write(tmp.path().join("settings.json"), r#"{"animations":false}"#).unwrap();
+    let old = load_settings(tmp.path());
+    assert!(!old.animations && old.creators.is_empty());
     let custom = Settings {
+        creators: [("a".into(), "jan-rp".into()), ("b".into(), String::new())].into(),
         memory_gb: 4.min(max_gb),
         animations: false,
         minimize_on_play: false,
+        stream_autoplay: true,
         enabled_custom_mods: vec!["test_mod".to_string()],
         game_dir: Some(tmp.path().join("gra")),
     };
     save_settings(tmp.path(), &custom).unwrap();
     let loaded = load_settings(tmp.path());
+    assert_eq!(loaded.creators, custom.creators);
     assert!(!loaded.animations);
     assert!(!loaded.minimize_on_play);
+    assert!(loaded.stream_autoplay);
     assert_eq!(loaded.enabled_custom_mods, vec!["test_mod".to_string()]);
     assert_eq!(loaded.game_dir, Some(tmp.path().join("gra")));
     assert_eq!(zakoland_launcher::core::game_root(tmp.path(), &loaded), tmp.path().join("gra"));
@@ -230,6 +238,11 @@ fn test_offline_account() {
     let p = offline_profile("Kowboj", "dlugiehaslo", true);
     assert_eq!(p.id, offline_uuid("Kowboj"));
     assert!(p.offline.as_ref().unwrap().register);
+    let mut credentials = p.offline.unwrap();
+    credentials.panel_code = "f".repeat(32);
+    assert!(!serde_json::to_string(&credentials).unwrap().contains(&credentials.panel_code));
+    let line = format!("Authorization: Offline {}", credentials.panel_code);
+    assert!(!zakoland_launcher::diagnostics::redact(&line, &[]).contains(&credentials.panel_code));
 }
 
 #[test]

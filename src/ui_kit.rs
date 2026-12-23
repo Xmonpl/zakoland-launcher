@@ -7,15 +7,15 @@ use std::time::Duration;
 
 // ---------------------------------------------------------------- palette
 
-pub const INK: u32 = 0x07060c;
-pub const GOLD: u32 = 0xf5c66e;
+pub const INK: u32 = 0x100d0b;
+pub const GOLD: u32 = 0xf3bd70;
 pub const GOLD_HI: u32 = 0xffe2a3;
 pub const GOLD_DEEP: u32 = 0xe08a3c;
 pub const VIOLET: u32 = 0x8b5cf6;
 pub const TEAL: u32 = 0x5ef2c4;
-pub const TEXT: u32 = 0xf6f3ff;
-pub const MUTED: u32 = 0xa7a2c0;
-pub const DIM: u32 = 0x6f6a88;
+pub const TEXT: u32 = 0xfff5e4;
+pub const MUTED: u32 = 0xc0b3a5;
+pub const DIM: u32 = 0xa59486;
 pub const GREEN: u32 = 0x5ee08a;
 pub const AMBER: u32 = 0xf0a65e;
 pub const ROSE: u32 = 0xf38ba0;
@@ -42,7 +42,7 @@ pub fn violet_gradient() -> Background {
 }
 
 pub fn glass() -> Background {
-    linear_gradient(160.0, linear_color_stop(alpha(0x1c1830, 0xd8), 0.0), linear_color_stop(alpha(0x0d0b16, 0xe6), 1.0))
+    linear_gradient(160.0, linear_color_stop(alpha(0x30251e, 0xf2), 0.0), linear_color_stop(alpha(0x151210, 0xf7), 1.0))
 }
 
 pub fn glow_shadow(color: u32, a: u8, blur: f32) -> Vec<BoxShadow> {
@@ -286,7 +286,7 @@ pub fn icon_button(id: impl Into<ElementId>, ic: Icon, d: f32) -> Stateful<Div> 
 
 pub fn panel() -> Div {
     div()
-        .rounded(px(22.0))
+        .rounded(px(15.0))
         .bg(glass())
         .border_1()
         .border_color(alpha(0xffffff, 0x14))
@@ -430,7 +430,7 @@ pub fn icon_pill(ic: Icon, text: impl Into<SharedString>, color: u32) -> Div {
         .px_3()
         .h(px(28.0))
         .rounded_full()
-        .bg(alpha(0x0a0812, 0xa8))
+        .bg(alpha(0x18120d, 0xb8))
         .border_1()
         .border_color(alpha(0xffffff, 0x22))
         .text_xs()

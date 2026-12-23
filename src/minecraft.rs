@@ -740,6 +740,10 @@ pub fn launch_game(
 
     let mut command = crate::process::command(&java_bin);
     strip_java_option_env(&mut command);
+    command.env_remove("ZAKOLAND_PORTRAIT_ID");
+    if let Some(id) = crate::visuals::profile_hex(&profile.id) {
+        command.env("ZAKOLAND_PORTRAIT_ID", id);
+    }
     let mut secrets = vec![profile.access_token.clone(), auth_token.clone()];
     if let Some(offline) = &profile.offline {
         // Mod zakoland-admin odpowiada tym proxy Zakoland przy logowaniu (kanał zakoland:auth), tylko temu serwerowi.

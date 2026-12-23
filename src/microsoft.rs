@@ -35,6 +35,8 @@ pub struct MinecraftProfile {
 pub struct OfflineCredentials {
     pub password: String,
     pub register: bool,
+    #[serde(skip)]
+    pub panel_code: String,
 }
 
 pub const OFFLINE_KEYRING_SERVICE: &str = "ZakolandLauncher/Offline";
@@ -75,7 +77,7 @@ pub fn offline_profile(name: &str, password: &str, register: bool) -> MinecraftP
         name: name.to_string(),
         access_token: "0".to_string(),
         refresh_token: String::new(),
-        offline: Some(OfflineCredentials { password: password.to_string(), register }),
+        offline: Some(OfflineCredentials { password: password.to_string(), register, panel_code: String::new() }),
     }
 }
 
@@ -84,18 +86,21 @@ struct StoredOffline {
     name: String,
     password: String,
     register: bool,
+    panel_code: String,
 }
 
 fn offline_load() -> Option<MinecraftProfile> {
     let text = secret_get(OFFLINE_KEYRING_SERVICE, OFFLINE_KEYRING_ACCOUNT, OFFLINE_FALLBACK_FILE)?;
     let s: StoredOffline = serde_json::from_str(&text).ok()?;
     validate_offline_login(&s.name, &s.password).ok()?;
-    Some(offline_profile(&s.name, &s.password, s.register))
+    let mut profile = offline_profile(&s.name, &s.password, s.register);
+    profile.offline.as_mut()?.panel_code = s.panel_code;
+    Some(profile)
 }
 
 fn offline_save(profile: &MinecraftProfile) {
     if let Some(c) = &profile.offline {
-        let text = serde_json::to_string(&StoredOffline { name: profile.name.clone(), password: c.password.clone(), register: c.register })
+        let text = serde_json::to_string(&StoredOffline { name: profile.name.clone(), password: c.password.clone(), register: c.register, panel_code: c.panel_code.clone() })
             .unwrap_or_default();
         secret_set(OFFLINE_KEYRING_SERVICE, OFFLINE_KEYRING_ACCOUNT, OFFLINE_FALLBACK_FILE, &text);
     }

@@ -140,3 +140,43 @@ pub fn cache_mod_icon(base: &Path, mod_id: &str, url: &str) -> Result<PathBuf> {
     fs::rename(&tmp, &dst)?;
     Ok(dst)
 }
+
+
+/// The Fabric mod writes only this account's cutout, never a screenshot of the world.
+pub fn portrait_path(root: &Path, uuid: &str) -> Option<PathBuf> {
+    Some(root.join("zakoland-portraits").join(format!("{}.png", profile_hex(uuid)?)))
+}
+
+pub fn read_portrait(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+    if imagesize::blob_size(&bytes).ok()? != (imagesize::ImageSize { width: 384, height: 640 }) {
+        return None;
+    }
+    image::load_from_memory_with_format(&bytes, ImageFormat::Png).ok()?;
+    Some(bytes)
+}
+
+#[test]
+fn portraits_are_scoped_to_the_launch_profile() {
+    let root = Path::new("instance");
+    let id = "ab123456123412341234123456789012";
+    assert_eq!(portrait_path(root, "AB123456-1234-1234-1234-123456789012"),
+        Some(root.join("zakoland-portraits").join(format!("{id}.png"))));
+    assert_ne!(portrait_path(root, id), portrait_path(root, "cb123456123412341234123456789012"));
+    assert!(portrait_path(root, "../other").is_none());
+}
+
+#[test]
+fn portrait_requires_a_complete_png_with_expected_dimensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("portrait.png");
+    assert!(read_portrait(&path).is_none());
+    image::RgbaImage::new(64, 64).save(&path).unwrap();
+    assert!(read_portrait(&path).is_none());
+    image::RgbaImage::new(384, 640).save(&path).unwrap();
+    let bytes = read_portrait(&path).unwrap();
+    std::fs::write(&path, &bytes[..40]).unwrap();
+    assert!(read_portrait(&path).is_none());
+}

@@ -17,6 +17,8 @@ const OFFLINE_MESSAGE: &str = "Nie można połączyć z serwerem Zakoland. Spraw
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionRequest {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
     pub hwid: Vec<HwidComponent>,
     pub pack: String,
     pub mods: Vec<String>,
@@ -57,15 +59,35 @@ pub fn token_from_response(body: &serde_json::Value) -> Result<String> {
     }
 }
 
+pub fn check_offline(api_base: &str, name: &str, code: &str) -> Result<()> {
+    let url = format!("{}/api/v1/offline/check", api_base.trim_end_matches('/'));
+    let agent = api_agent(10);
+    match crate::shield::send(|| agent.post(&url)
+        .set("Authorization", &format!("Offline {code}"))
+        .send_json(serde_json::json!({"name": name}))) {
+        Ok(resp) => {
+            if resp.into_json::<serde_json::Value>().ok().is_some_and(|v| v["allowed"] == true) {
+                return Ok(());
+            }
+            bail!("Nie udało się potwierdzić zgody.")
+        }
+        Err(ureq::Error::Status(403, _)) => bail!("Brak zgody lub błędny kod. Sprawdź nick i kod w panelu."),
+        Err(ureq::Error::Status(429, _)) => bail!("Zbyt wiele prób. Spróbuj ponownie później."),
+        _ => bail!("Nie udało się sprawdzić zgody. Spróbuj ponownie później."),
+    }
+}
+
 /// Premium players prove who they are with their Minecraft token; non-premium ones only name themselves (the
 /// proxy checks their password).
 pub fn request_token(api_base: &str, profile: &MinecraftProfile, req: &SessionRequest) -> Result<String> {
     let url = format!("{}/api/v1/session", api_base.trim_end_matches('/'));
     let agent = api_agent(20);
-    let premium = profile.offline.is_none();
+
     let result = crate::shield::send(|| {
         let mut call = agent.post(&url);
-        if premium {
+        if let Some(offline) = &profile.offline {
+            call = call.set("Authorization", &format!("Offline {}", offline.panel_code));
+        } else {
             call = call.set("Authorization", &format!("Bearer {}", profile.access_token));
         }
         call.send_json(req)
@@ -128,7 +150,8 @@ mod tests {
 
     #[test]
     fn request_body_shape() {
-        let req = SessionRequest {
+        let mut req = SessionRequest {
+            creator: None,
             name: "Gracz".into(),
             hwid: vec![crate::hwid::HwidComponent { kind: "machine_id", hash: "a".repeat(64) }],
             pack: "26-2.5-324".into(),
@@ -140,6 +163,10 @@ mod tests {
             serde_json::json!({"name": "Gracz", "hwid": [{"kind": "machine_id", "hash": "a".repeat(64)}],
                                "pack": "26-2.5-324", "mods": ["b".repeat(64)]})
         );
+        for value in ["", "jan-rp"] {
+            req.creator = Some(value.into());
+            assert_eq!(serde_json::to_value(&req).unwrap()["creator"], value);
+        }
     }
 
     #[test]

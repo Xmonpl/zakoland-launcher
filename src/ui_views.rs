@@ -41,8 +41,8 @@ const MONO: &str = "Consolas";
 const MONO: &str = "monospace";
 
 const TOPBAR_H: f32 = 64.0;
-const TAB_W: f32 = 108.0;
-const TABS: [NavTab; 4] = [NavTab::Home, NavTab::Screenshots, NavTab::Mods, NavTab::Settings];
+const TAB_W: f32 = 96.0;
+const TABS: [NavTab; 5] = [NavTab::Home, NavTab::Screenshots, NavTab::Mods, NavTab::Streams, NavTab::Settings];
 
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_INSET: f32 = 78.0;
@@ -65,6 +65,7 @@ fn nav_icon(t: NavTab) -> Icon {
         NavTab::Home => Icon::Home,
         NavTab::Screenshots => Icon::Images,
         NavTab::Mods => Icon::Wrench,
+        NavTab::Streams => Icon::Play,
         NavTab::Settings => Icon::Settings,
     }
 }
@@ -98,6 +99,67 @@ fn ken_burns(on: bool, path: PathBuf, id: impl Into<ElementId>, flip: bool) -> A
     fill().overflow_hidden().child(image).into_any_element()
 }
 
+/// Wind-blown sand and a tumbleweed just above the cards.
+fn prairie_wind() -> AnyElement {
+    looping(true, div().size_full(), "prairie-wind", 14500, |t| t, 0.0, |el, t| {
+        el.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            for i in 0..28 {
+                let seed = i as f32;
+                let u = (t * (2.0 + seed % 3.0) + seed * 0.618).fract();
+                let x = width * u;
+                let y = 52.0 - (seed * 11.7 % 33.0) + 5.0 * (u * 9.0 + seed).sin();
+                let fade = (u * std::f32::consts::PI).sin();
+                window.paint_quad(gpui::fill(Bounds::new(at(x, y), size(px(2.0 + seed % 5.0), px(1.6))),
+                    alpha(0xffcb78, (145.0 * fade) as u8)));
+            }
+            // Cross in a gust, then leave the scene still for a few seconds.
+            let u = (t - 0.12) / 0.52;
+            if !(0.0..1.0).contains(&u) { return; }
+            let distance = u * (width + 44.0);
+            let x = distance - 22.0;
+            let bounce = (u * 19.0).sin().abs() * (4.0 + 10.0 * (u * 7.0).sin().abs());
+            let y = 43.0 - bounce;
+            window.paint_quad(gpui::fill(Bounds::new(at(x - 15.0, 60.0), size(px(30.), px(4.))),
+                alpha(0x261005, 0x66)).corner_radii(px(2.)));
+            for (layer, color) in [0x381d0a, 0x9a5720, 0xf0b661].into_iter().enumerate() {
+                let mut twigs = PathBuilder::stroke(px(1.8 - layer as f32 * 0.4));
+                for j in 0..8 {
+                    let k = (8 * layer + j) as f32;
+                    let a = distance / 17.0 + k * 2.4 + (k * 1.7).sin() * 0.32;
+                    let p = |r: f32, angle: f32| at(x + r * angle.cos(), y + r * angle.sin());
+                    let tip = 14.0 + (k * 5.3).sin() * 4.0;
+                    twigs.move_to(p(12.0, a - 2.3));
+                    twigs.curve_to(p(tip, a), p(4.0 + k % 14.0, a - 1.3));
+                    twigs.move_to(p(tip * 0.66, a - 0.45));
+                    twigs.line_to(p(tip + 1.0, a - 0.62));
+                }
+                if let Ok(path) = twigs.build() { window.paint_path(path, rgb(color)); }
+            }
+        }).size_full())
+    })
+}
+
+fn character_portrait(portrait: Arc<Image>) -> Div {
+    // The inventory render leaves 58 of 640 pixels below the soles.
+    let mut ground = div().absolute().left_0().bottom(px(28.0)).w_full().h_0();
+    for i in 0..14 {
+        let r = i as f32 / 13.0;
+        let width = 164.0 - 106.0 * r;
+        let height = 26.0 - 19.0 * r;
+        ground = ground.child(div().absolute().rounded_full()
+            .left(px((208.0 - width) / 2.0)).top(px(-height / 2.0))
+            .w(px(width)).h(px(height)).bg(alpha(0x170903, 0x19)));
+    }
+    div().flex().flex_col().items_center().justify_center().gap_1().w(px(208.0))
+        .child(div().relative().w_full().h(px(310.0)).flex_shrink_0()
+            .child(ground)
+            .child(img(portrait).absolute().top_0().left(px(11.0)).w(px(186.0)).h(px(310.0)).object_fit(ObjectFit::Contain)))
+        .child(div().rounded_full().bg(alpha(0x160f0b, 0xb0)).px_3().py_1()
+            .child(eyebrow("OSTATNIA POSTAĆ")))
+}
+
 impl ZakolandApp {
     fn thumb_for(&self, entry: &ScreenshotEntry) -> Option<PathBuf> {
         self.thumb_map.get(&entry.path).cloned()
@@ -120,6 +182,14 @@ impl ZakolandApp {
             }
         }
         v
+    }
+
+    fn account_label(&self) -> &'static str {
+        match &self.account.profile {
+            None => "Wybierz konto",
+            Some(p) if p.offline.is_some() => "Non-premium",
+            Some(_) => "Konto Microsoft",
+        }
     }
 
     fn signed_in(&self) -> bool {
@@ -316,10 +386,16 @@ impl ZakolandApp {
                         div()
                             .text_size(px(13.0))
                             .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                            .text_color(if active { rgb(TEXT) } else { rgb(0xb9b4cf) })
+                            .text_color(if active { rgb(TEXT) } else { rgb(0xd3c5b5) })
                             .group_hover(group, |s| s.text_color(rgb(TEXT)))
                             .child(t.nav_label()),
-                    ),
+                    )
+                    .when(t == NavTab::Streams && !self.channels.live.is_empty(), |tab| {
+                        tab.relative().child(div().absolute().top(px(-5.)).right(px(-2.))
+                            .flex().justify_center().items_center().rounded_full().min_w(px(18.)).px_1().h(px(18.))
+                            .bg(rgb(0xc63546)).text_color(rgb(0xffffff)).text_xs().font_weight(FontWeight::BOLD)
+                            .child(self.channels.live.len().to_string()))
+                    }),
             );
         }
 
@@ -375,7 +451,7 @@ impl ZakolandApp {
                     .flex()
                     .flex_col()
                     .child(div().text_size(px(13.0)).line_height(px(16.0)).font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(name))
-                    .child(div().text_size(px(10.0)).line_height(px(13.0)).text_color(rgb(MUTED)).child("Konto Microsoft")),
+                    .child(div().text_size(px(10.0)).line_height(px(13.0)).text_color(rgb(MUTED)).child(self.account_label())),
             )
             .child(icon(if self.signed_in() { Icon::ChevronDown } else { Icon::LogOut }, 14.0, rgb(MUTED)));
 
@@ -507,10 +583,15 @@ impl ZakolandApp {
                                     .flex()
                                     .flex_col()
                                     .child(div().text_base().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child(name))
-                                    .child(div().flex().flex_row().items_center().gap_1().child(icon(Icon::Check, 11.0, rgb(GREEN))).child(div().text_xs().text_color(rgb(0xc9f2d6)).child("Konto Microsoft"))),
+                                    .child(div().flex().flex_row().items_center().gap_1().child(icon(Icon::Check, 11.0, rgb(GREEN))).child(div().text_xs().text_color(rgb(0xc9f2d6)).child(self.account_label()))),
                             ),
                     ),
             )
+            .child(row("menu-panel", Icon::External, "Konto i Minecraft", GOLD).on_click(cx.listener(|app, _, _, cx| {
+                app.account_menu_open = false;
+                open_url("https://zakoland.pl/panel/konto");
+                cx.notify();
+            })))
             .child(row("menu-settings", Icon::Settings, "Ustawienia", TEXT).on_click(cx.listener(|app, _, _, cx| {
                 app.set_tab(NavTab::Settings);
                 cx.notify();
@@ -553,14 +634,14 @@ impl ZakolandApp {
         let anim = self.anim_on();
         let running = self.is_game_running();
         let pct = (self.progress_val * 100.0).clamp(0.0, 100.0);
-        let w = 360.0;
-        let h = 76.0;
+
+        let h = 68.0;
 
         let base = div()
             .id("btn-play-main")
             .relative()
             .overflow_hidden()
-            .w(px(w))
+            .w_full()
             .h(px(h))
             .rounded(px(20.0))
             .flex()
@@ -573,6 +654,15 @@ impl ZakolandApp {
                 cx.notify();
             }));
 
+        let left = crate::community::remaining(self.opens_at);
+        if left > 0 && !running && !self.busy {
+            return base.bg(alpha(0x26190e, 0xf0)).border_1().border_color(alpha(GOLD, 0x90))
+                .child(div().flex().flex_col().items_center()
+                    .child(div().text_xs().text_color(rgb(GOLD)).child("KONSERWACJA · OTWARCIE ZA"))
+                    .child(div().font_family(MONO).text_xl().font_weight(FontWeight::BOLD)
+                        .text_color(rgb(TEXT)).child(crate::community::countdown(left))))
+                .into_any_element();
+        }
         if running {
             return base
                 .bg(linear_gradient(100.0, linear_color_stop(alpha(0x1f6b45, 0xf0), 0.0), linear_color_stop(alpha(0x0f3a26, 0xf0), 1.0)))
@@ -602,7 +692,7 @@ impl ZakolandApp {
                 .bg(linear_gradient(90.0, linear_color_stop(alpha(GOLD_DEEP, 0x90), 0.0), linear_color_stop(alpha(GOLD, 0xd0), 1.0)));
             let shimmer = looping(
                 anim,
-                div().absolute().top_0().w(px(120.0)).h_full().rounded(px(20.0)).bg(linear_gradient(
+                div().absolute().top_0().w(relative(0.52)).h_full().rounded(px(20.0)).bg(linear_gradient(
                     90.0,
                     linear_color_stop(alpha(0xffffff, 0x00), 0.0),
                     linear_color_stop(alpha(0xffffff, 0x40), 1.0),
@@ -612,10 +702,10 @@ impl ZakolandApp {
                 |t| t,
                 0.0,
                 // Tylko w obrębie przycisku: wystający połysk nie miałby zaokrąglonych rogów.
-                move |el, t| el.left(px(t * (w - 120.0))).opacity(1.0 - (2.0 * t - 1.0).powi(4)),
+                move |el, t| el.left(relative(t * 0.48)).opacity(1.0 - (2.0 * t - 1.0).powi(4)),
             );
             return base
-                .bg(alpha(0x15121f, 0xf0))
+                .bg(alpha(0x221b15, 0xf0))
                 .border_1()
                 .border_color(alpha(GOLD, 0x60))
                 .child(fill_bar)
@@ -641,7 +731,7 @@ impl ZakolandApp {
                                 .flex()
                                 .flex_col()
                                 .child(div().text_size(px(20.0)).line_height(px(24.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(TEXT)).child(format!("{pct:.0}%")))
-                                .child(div().text_xs().text_color(rgb(0xe9dcc0)).child("Pobieranie plików…")),
+                                .child(div().text_xs().text_color(rgb(0xe9dcc0)).child("Przygotowywanie gry…")),
                         ),
                 )
                 .into_any_element();
@@ -650,7 +740,7 @@ impl ZakolandApp {
         let (title, sub) = if self.signed_in() {
             ("GRAJ", "Zakoland RP")
         } else {
-            ("ZALOGUJ I GRAJ", "Potrzebne konto Microsoft")
+            ("ZALOGUJ I GRAJ", "Wybierz konto Minecraft")
         };
         let shine = looping(
             anim,
@@ -665,7 +755,7 @@ impl ZakolandApp {
             0.0,
             move |el, t| {
                 let local = window_t(t, 0.0, 0.45);
-                el.left(px(-120.0 + local * (w + 200.0))).opacity(if local >= 1.0 { 0.0 } else { 1.0 })
+                el.left(relative(-0.35 + local * 1.45)).opacity(if local >= 1.0 { 0.0 } else { 1.0 })
             },
         );
         let btn = base
@@ -691,15 +781,15 @@ impl ZakolandApp {
                     .relative()
                     .flex()
                     .flex_col()
-                    .child(div().text_size(px(24.0)).line_height(px(28.0)).font_weight(FontWeight::BLACK).text_color(rgb(0x2a1a08)).child(title))
+                    .child(div().text_size(px(if self.signed_in() { 24.0 } else { 18.0 })).line_height(px(28.0)).font_weight(FontWeight::BLACK).text_color(rgb(0x2a1a08)).child(title))
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0x5a3a14)).child(sub)),
             );
         looping(anim, btn, "play-pulse", 2400, pulsating_between(0.0, 1.0), 0.5, |el, v| {
             el.shadow(vec![
                 BoxShadow {
-                    color: Hsla::from(alpha(GOLD, 0x90)),
+                    color: Hsla::from(alpha(GOLD, 0x50)),
                     offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(16.0 + 30.0 * v),
+                    blur_radius: px(9.0 + 9.0 * v),
                     spread_radius: px(0.0),
                 },
                 BoxShadow {
@@ -772,14 +862,14 @@ impl ZakolandApp {
             .flex_col()
             .gap_3()
             .max_w(px(560.0))
-            .child(reveal(anim, div().child(eyebrow("SEZON 1 · MINECRAFT ROLEPLAY")), g, 0))
+            .child(reveal(anim, div().child(eyebrow("SEZON 1    /    MINECRAFT ROLEPLAY")), g, 0))
             .child(reveal(
                 anim,
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_size(px(80.0)).line_height(px(82.0)).font_weight(FontWeight::BLACK).text_color(rgb(0xffffff)).child("Zakoland"))
+                    .child(div().font_family("Georgia").text_size(px(76.0)).line_height(px(84.0)).font_weight(FontWeight::BLACK).text_color(rgb(0xffffff)).child("Zakoland"))
                     .child(underline),
                 g,
                 1,
@@ -790,8 +880,8 @@ impl ZakolandApp {
                     .max_w(px(460.0))
                     .text_size(px(16.0))
                     .line_height(px(24.0))
-                    .text_color(rgb(0xddd7ef))
-                    .child("Dziki Zachód, magia i proch. Paczkę i mody aktualizujemy za Ciebie."),
+                    .text_color(rgb(0xf0dfc8))
+                    .child("Dziki Zachód, magia i proch. Jaką historię napiszesz na pograniczu?"),
                 g,
                 2,
             ))
@@ -802,12 +892,19 @@ impl ZakolandApp {
                     .flex_row()
                     .gap_2()
                     .mt_2()
+                    .child(ghost_button("btn-player-panel", Some(Icon::User), "Panel gracza").on_click(cx.listener(|_, _, _, _| open_url("https://zakoland.pl/panel"))))
                     .child(discord_btn)
                     .child(ghost_button("btn-discover-kingdom", Some(Icon::Globe), "zakoland.pl").on_click(cx.listener(|_, _, _, _| open_url(WEBSITE)))),
                 g,
                 3,
             ))
-            .child(reveal(anim, div().mt_3().child(caption), g, 4));
+            .child(reveal(anim, div().mt_3().child(caption), g, 4))
+            .child(reveal(anim, div().mt_2().w(px(286.0)).child(self.view_play_button(cx)), g, 10))
+            .when(self.busy || (!self.status_text.is_empty()
+                && !self.status_text.starts_with("Cześć, ")
+                && !matches!(self.status_text.as_str(), "Zaloguj się, żeby zagrać." | "Gra zamknięta." | "Gra wystartowała.")),
+                |d| d.child(div().max_w(px(455.0)).rounded_lg().px_3().py_2()
+                    .bg(alpha(INK, 0xc0)).text_sm().text_color(rgb(TEXT)).child(self.status_text.clone())));
 
         // --- slide selector (right edge)
         let mut dots = div().flex().flex_col().items_end().gap_2();
@@ -862,59 +959,12 @@ impl ZakolandApp {
                     }))),
             );
 
-        // --- launch dock
-        let pack_mc = self.manifest.as_ref().map(|m| format!("Minecraft {}", m.minecraft_version)).unwrap_or_else(|| "Minecraft Java".to_string());
-        let pack_ver = self
-            .manifest
-            .as_ref()
-            .map(|m| m.version.clone())
-            .filter(|s| !s.is_empty())
-            .map(|v| format!("Paczka {v}"))
-            .unwrap_or_else(|| "Paczka auto".to_string());
-        let mem_chip = div()
-            .id("chip-memory")
-            .cursor_pointer()
-            .hover(|s| s.opacity(0.8))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.set_tab(NavTab::Settings);
-                cx.notify();
-            }))
-            .child(icon_pill(Icon::Cpu, format!("{} GB RAM", self.settings.memory_gb), GOLD));
-        let status_line = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .max_w(px(520.0))
-            .child(if self.busy {
-                looping(anim, icon(Icon::Refresh, 13.0, rgb(GOLD)), "status-spin", 900, pulsating_between(0.3, 1.0), 1.0, |el, v| el.opacity(v))
-            } else {
-                icon(Icon::Info, 13.0, rgb(MUTED)).into_any_element()
-            })
-            .child(div().text_sm().text_color(rgb(0xd6d0e8)).truncate().child(self.status_text.clone()));
-        let dock = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_3()
-            .child(self.view_play_button(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(icon_pill(Icon::Zap, pack_mc, GOLD))
-                    .child(icon_pill(Icon::Download, pack_ver, GOLD))
-                    .child(mem_chip),
-            )
-            .child(once(anim, status_line, ElementId::NamedInteger("status".into(), text_hash(&self.status_text)), 400, |el, t| el.opacity(t)));
-
         // --- cards
         let cards = div()
             .flex()
             .flex_row()
             .gap_4()
-            .h(px(168.0))
+            .h(px(150.0))
             .flex_shrink_0()
             .child(reveal(anim, self.card_pack(cx), g, 5))
             .child(reveal(anim, self.card_gallery(cx), g, 6))
@@ -927,8 +977,8 @@ impl ZakolandApp {
             .flex()
             .flex_col()
             .px(px(44.0))
-            .pt(px(36.0))
-            .pb(px(24.0))
+            .pt(px(22.0))
+            .pb(px(22.0))
             .child(
                 div()
                     .flex_1()
@@ -937,9 +987,12 @@ impl ZakolandApp {
                     .flex_row()
                     .justify_between()
                     .child(hero)
+                    .when_some(self.portrait.clone(), |row, portrait| {
+                        row.child(reveal(anim, character_portrait(portrait), g, 9))
+                    })
                     .child(div().flex().flex_col().justify_center().child(reveal_x(anim, selector, g, 3, 30.0))),
             )
-            .child(div().pb_5().flex().justify_center().child(reveal(anim, dock, g, 4)))
+            .child(div().h(px(68.0)).flex_shrink_0().overflow_hidden().when(anim, |d| d.child(prairie_wind())))
             .child(cards)
     }
 
@@ -951,7 +1004,7 @@ impl ZakolandApp {
             .relative()
             .overflow_hidden()
             .h_full()
-            .rounded(px(18.0))
+            .rounded(px(14.0))
             .bg(glass())
             .border_1()
             .border_color(alpha(0xffffff, 0x14))
@@ -1062,6 +1115,140 @@ impl ZakolandApp {
             .child(self.card_body(Icon::Camera, "GALERIA", "Zrzuty ekranu", body))
     }
 
+    fn stream_avatar(&self, name: &str, url: Option<&String>) -> Div {
+        let circle = div().flex_shrink_0().flex().items_center().justify_center()
+            .rounded_full().size(px(44.)).bg(alpha(GOLD, 0x20));
+        if let Some(Some(image)) = url.and_then(|key| self.stream_avatars.get(key)) {
+            return circle.child(img(image.clone()).size(px(44.)).rounded_full().object_fit(ObjectFit::Cover));
+        }
+        circle.text_color(rgb(GOLD)).font_weight(FontWeight::BOLD)
+            .child(name.chars().next().unwrap_or('?').to_uppercase().to_string())
+    }
+
+    /// Preview picture with the "live" badge; the caller sets its size.
+    fn stream_preview(&self, stream: &crate::community::Stream) -> Div {
+        let mut preview = div().relative().rounded(px(14.)).overflow_hidden().bg(rgb(INK));
+        if let Some(image) = &stream.preview {
+            preview = preview.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover).rounded(px(14.)));
+        } else if let Some(path) = self.scene(Scene::Town) {
+            preview = preview.child(img(path).size_full().object_fit(ObjectFit::Cover).rounded(px(14.)));
+        }
+        preview.child(div().absolute().left_3().top_3().rounded_md().px_3().py_1()
+            .bg(rgb(0xc63546)).text_xs().font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("●  NA ŻYWO"))
+    }
+
+    fn view_player(&self, player: &Entity<crate::stream_player::Player>, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
+        let (login, chat) = (&player.read(cx).login, player.read(cx).chat_width());
+        let stream = self.channels.live.iter().find(|s| &s.login == login);
+        let name = stream.map_or(login, |s| &s.name);
+        let about = div().flex_1().min_w_0().flex().flex_col()
+            .child(div().truncate().font_weight(FontWeight::BOLD).text_color(rgb(GOLD_HI)).child(name.clone()))
+            .child(div().truncate().text_sm().text_color(rgb(MUTED))
+                .child(stream.map_or("Transmisja się zakończyła.".to_string(), |s| s.title.clone())));
+        // the whole picture fits under the navigation bar and the row above it
+        let video = ((width - chat) * 9. / 16.).min(height - 218.).max(200.);
+        div().flex().flex_col().gap_4()
+            .child(div().flex().items_center().gap_4()
+                .child(ghost_button("player-back", Some(Icon::ChevronLeft), "Wszystkie streamy")
+                    .on_click(cx.listener(|app, _, _, cx| { app.player = None; cx.notify(); })))
+                .child(self.stream_avatar(name, stream.and_then(|s| s.avatar.as_ref())))
+                .child(about)
+                .children(stream.map(|s| div().flex().gap_2().items_center().text_sm().text_color(rgb(MUTED))
+                    .child(icon(Icon::Users, 16., rgb(GOLD))).child(s.viewers.to_string()))))
+            .child(panel().w_full().h(px(video)).overflow_hidden().child(player.clone()))
+    }
+
+    /// One live channel gets a wide card, more of them a grid. `width` is the page's width.
+    fn view_streams(&self, width: f32, height: f32, cx: &mut Context<Self>) -> Div {
+        if let Some(player) = &self.player {
+            return self.view_player(player, width, height, cx);
+        }
+        let autoplay = self.settings.stream_autoplay;
+        let toggle = panel().id("btn-toggle-autoplay").flex_shrink_0().w(px(370.)).p_4().cursor_pointer()
+            .flex().items_center().gap_4()
+            .hover(|s| s.border_color(alpha(GOLD, 0x65)))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                .child(div().text_sm().font_weight(FontWeight::BOLD).child("Stream podczas gry"))
+                .child(div().text_xs().text_color(rgb(MUTED))
+                    .child("Po starcie gry otwiera małe okno z transmisją, bardzo cicho i w najniższej jakości.")))
+            .child(switch(self.anim_on(), "sw-autoplay", autoplay))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.settings.stream_autoplay = !app.settings.stream_autoplay;
+                let _ = save_settings(&app.base, &app.settings);
+                app.sync_autoplay(cx);
+                cx.notify();
+            }));
+        let mut page = div().flex().flex_col().gap_5().child(div().flex().items_end().justify_between().gap_6()
+            .child(page_header(
+                self.anim_on(), self.nav_gen, "TWITCH  /  ZAKOLAND", "Streamy twórców",
+                "Wybierz kanał, żeby obejrzeć transmisję. Lista odświeża się co 30 sekund.",
+            ))
+            .child(toggle));
+        if self.stream_status != Some(true) || self.channels.live.is_empty() {
+            let message = match self.stream_status {
+                None => "Sprawdzamy, kto teraz nadaje…",
+                Some(false) => "Nie udało się odświeżyć listy. Spróbujemy ponownie za chwilę.",
+                Some(true) => "Teraz nikt nie transmituje Zakolandu.",
+            };
+            page = page.child(panel().p_6().text_color(rgb(MUTED)).child(message));
+        }
+        if let [stream] = self.channels.live.as_slice() {
+            let login = stream.login.clone();
+            let preview = self.stream_preview(stream).h_full().w(relative(0.52));
+            let (font, line, lines) = if stream.title.chars().count() > 85 {
+                (19., 24., 4)
+            } else {
+                (26., 32., 3)
+            };
+            let details = div().flex_1().min_w_0().flex().flex_col().justify_center().items_start().px_8().gap_4()
+                .child(div().flex().items_center().gap_3()
+                    .child(self.stream_avatar(&stream.name, stream.avatar.as_ref()))
+                    .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(rgb(GOLD_HI)).child(stream.name.clone())))
+                .child(div().w_full().text_size(px(font)).line_height(px(line)).font_weight(FontWeight::BOLD)
+                    .line_clamp(lines).child(stream.title.clone()))
+                .child(div().flex().gap_2().items_center().text_sm().text_color(rgb(MUTED))
+                    .child(icon(Icon::Users, 16., rgb(GOLD))).child(format!("Widzowie: {}", stream.viewers)))
+                .child(primary_button("watch-stream", Some(Icon::Play), "Oglądaj na żywo")
+                    .on_click(cx.listener(move |app, _, _, cx| app.watch(&login, cx))));
+            page = page.child(panel().h(px(310.)).flex_shrink_0().flex().child(preview).child(details));
+        } else if !self.channels.live.is_empty() {
+            const GAP: f32 = 16.;
+            let columns = self.channels.live.len().min(3) as u16;
+            let card_width = (width - GAP * f32::from(columns - 1)) / f32::from(columns);
+            let mut grid = div().grid().grid_cols(columns).gap(px(GAP));
+            for (i, stream) in self.channels.live.iter().enumerate() {
+                let login = stream.login.clone();
+                grid = grid.child(panel().id(("watch-stream", i)).cursor_pointer().min_w_0().flex().flex_col()
+                    .hover(|s| s.border_color(alpha(GOLD, 0x90)))
+                    .child(self.stream_preview(stream).w_full().h(px(card_width * 9. / 16.)).flex_shrink_0()
+                        .child(div().absolute().right_3().top_3().rounded_md().px_2().py_1().bg(alpha(INK, 0xd0))
+                            .flex().items_center().gap_1().text_xs().font_weight(FontWeight::BOLD)
+                            .child(icon(Icon::Users, 13., rgb(GOLD))).child(stream.viewers.to_string())))
+                    .child(div().p_4().flex().gap_3()
+                        .child(self.stream_avatar(&stream.name, stream.avatar.as_ref()))
+                        .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                            .child(div().w_full().truncate().font_weight(FontWeight::BOLD).text_color(rgb(GOLD_HI)).child(stream.name.clone()))
+                            .child(div().w_full().text_sm().line_height(px(20.)).line_clamp(2).child(stream.title.clone()))))
+                    .on_click(cx.listener(move |app, _, _, cx| app.watch(&login, cx))));
+            }
+            page = page.child(grid);
+        }
+        if !self.channels.offline.is_empty() {
+            let mut grid = div().grid().grid_cols(4).gap_3();
+            for (i, channel) in self.channels.offline.iter().enumerate() {
+                let login = channel.login.clone();
+                grid = grid.child(div().id(("channel", i)).cursor_pointer().flex().items_center().gap_3()
+                    .rounded(px(12.)).p_3().bg(alpha(0xffffff, 0x09)).border_1().border_color(alpha(GOLD, 0x24))
+                    .hover(|s| s.bg(alpha(GOLD, 0x14)).border_color(alpha(GOLD, 0x65)))
+                    .child(self.stream_avatar(&channel.name, channel.avatar.as_ref()))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::BOLD).child(channel.name.clone()))
+                    .on_click(move |_, _, _| open_url(&crate::stream_player::channel_url(&login))));
+            }
+            page = page.child(section_title(Icon::Users, "Pozostałe kanały")).child(grid);
+        }
+        page
+    }
+
     fn card_discord(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let anim = self.anim_on();
         let watermark = looping(
@@ -1116,7 +1303,7 @@ impl ZakolandApp {
         let copy_addr = address.clone();
         let mut players = div().flex().flex_row().gap_1().overflow_hidden();
         for n in names {
-            players = players.child(div().px_2().py(px(1.0)).rounded(px(6.0)).bg(alpha(0xffffff, 0x10)).text_size(px(10.0)).text_color(rgb(0xd6d0e8)).child(n));
+            players = players.child(div().px_2().py(px(1.0)).rounded(px(6.0)).bg(alpha(0xffffff, 0x10)).text_size(px(10.0)).text_color(rgb(0xf3e7d8)).child(n));
         }
         let bar = div()
             .h(px(4.0))
@@ -2191,7 +2378,43 @@ impl ZakolandApp {
     // ------------------------------------------------------------- overlays
 
     fn scrim(&self) -> Div {
-        fill().occlude().flex().items_center().justify_center().bg(alpha(0x05040a, 0xd0))
+        fill().occlude().flex().items_center().justify_center().bg(alpha(0x0c0907, 0xd0))
+    }
+
+    fn view_creator_modal(&self, prompt: &crate::creators::Prompt, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div().id("creators").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2();
+        for (index, creator) in prompt.choices.iter().enumerate() {
+            let slug = creator.slug.clone();
+            let initial = creator.name.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
+            list = list.child(
+                div().id(("creator", index)).flex_shrink_0().flex().items_center().gap_3().p_3()
+                    .rounded(px(12.0)).bg(alpha(0xffffff, 0x0b)).cursor_pointer()
+                    .hover(|s| s.bg(alpha(GOLD, 0x24)))
+                    .child(div().size(px(36.0)).rounded_full().bg(alpha(GOLD, 0x20)).text_color(rgb(GOLD))
+                        .flex().items_center().justify_center().font_weight(FontWeight::BOLD).child(initial))
+                    .child(div().flex_1().text_color(rgb(TEXT)).child(creator.name.clone()))
+                    .child(div().text_sm().text_color(rgb(GOLD)).child("Wybierz"))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.answer_creator(Some(slug.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+        let dialog = panel().w(px(540.0)).h(px(500.0)).p_6().flex().flex_col().gap_4()
+            .child(div().flex().items_center().justify_between()
+                .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("Od kogo do nas trafiasz?"))
+                .child(icon_button("creator-close", Icon::Close, 36.0).on_click(cx.listener(|app, _, _, cx| {
+                    app.answer_creator(None);
+                    cx.notify();
+                }))))
+            .child(div().text_sm().text_color(rgb(MUTED))
+                .child("Wybór jest stały dla tego konta Minecraft. W sklepie podpowiemy Ci kod rabatowy twórcy, jeśli jest dostępny."))
+            .child(list)
+            .child(ghost_button("creator-skip", None, "Pomiń").on_click(cx.listener(|app, _, _, cx| {
+                app.answer_creator(Some(String::new()));
+                cx.notify();
+            })));
+        self.scrim().child(dialog).into_any_element()
     }
 
     fn view_login_modal(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2291,7 +2514,7 @@ impl ZakolandApp {
                     .text_xs()
                     .text_color(rgb(GOLD))
                     .hover(|s| s.underline())
-                    .child("Nie masz Minecrafta premium? Graj nickiem i hasłem →")
+                    .child("Masz zgodę na konto non-premium? Zaloguj się →")
                     .on_click(cx.listener(|app, _, window, cx| {
                         app.show_offline_login();
                         window.focus(&app.focus_handle);
@@ -2325,7 +2548,7 @@ impl ZakolandApp {
         let modal = panel()
             .overflow_hidden()
             .w(px(800.0))
-            .h(px(if self.login_offline { 500.0 } else { 440.0 }))
+            .h(px(if self.login_offline { 590.0 } else { 440.0 }))
             .flex()
             .flex_row()
             .border_color(alpha(GOLD, 0x50))
@@ -2350,7 +2573,7 @@ impl ZakolandApp {
                 .child(
                     div()
                         .id(id)
-                        .cursor_text()
+                        .cursor_text().overflow_hidden()
                         .h(px(42.0))
                         .px_3()
                         .flex()
@@ -2379,17 +2602,19 @@ impl ZakolandApp {
             .flex_row()
             .gap_2()
             .child(chip("chip-offline-login", "Mam konto", !register).on_click(cx.listener(|app, _, _, cx| {
+                if app.offline_checking { return; }
                 app.offline_register = false;
                 cx.notify();
             })))
             .child(chip("chip-offline-register", "Nowe konto", register).on_click(cx.listener(|app, _, _, cx| {
+                if app.offline_checking { return; }
                 app.offline_register = true;
                 cx.notify();
             })));
         let hint = if register {
-            "Konto założy się przy pierwszym wejściu do gry. Nick nie może należeć do konta premium ani do innego gracza; za pierwszym razem serwer poprosi też o weryfikację na Discordzie."
+            "Użyj nicku zatwierdzonego przez administrację. Przy pierwszym wejściu serwer zarejestruje hasło i poprosi o weryfikację Discord."
         } else {
-            "Hasło sprawdzi serwer przy wejściu do gry. Launcher zapamięta konto do wylogowania."
+            "Kod znajdziesz w zakładce „Konto i Minecraft”. Hasło sprawdzi serwer przy wejściu do gry."
         };
         let mut col = div()
             .flex_1()
@@ -2399,11 +2624,16 @@ impl ZakolandApp {
             .flex_col()
             .gap_3()
             .child(eyebrow("KONTO NON-PREMIUM"))
-            .child(div().text_size(px(24.0)).line_height(px(30.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(TEXT)).child("Graj nickiem i hasłem"))
+            .child(div().text_size(px(24.0)).line_height(px(30.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(rgb(TEXT)).child("Dostęp za zgodą administracji"))
             .child(mode)
             .child(field("offline-name", "NICK", self.offline_name.clone(), focus == Some(crate::ui::OfflineField::Name), crate::ui::OfflineField::Name, "np. Kowboj_Joe"))
             .child(field("offline-password", "HASŁO", masked, focus == Some(crate::ui::OfflineField::Password), crate::ui::OfflineField::Password, "co najmniej 8 znaków"))
-            .child(div().text_xs().line_height(px(17.0)).text_color(rgb(MUTED)).child(hint));
+            .child(field("offline-code", "KOD Z PANELU", "•".repeat(self.offline_code.chars().count().min(32)),
+                focus == Some(crate::ui::OfflineField::Code), crate::ui::OfflineField::Code, "Wklej swój kod dostępu"))
+            .child(div().text_xs().line_height(px(17.0)).text_color(rgb(MUTED)).child(hint))
+            .child(div().id("offline-panel").cursor_pointer().text_sm().text_color(rgb(GOLD))
+                .hover(|s| s.underline()).child("Otwórz Konto i Minecraft ↗")
+                .on_click(cx.listener(|_, _, _, _| open_url("https://zakoland.pl/panel/konto"))));
         if let Some(err) = &self.offline_error {
             col = col.child(div().text_xs().text_color(rgb(ROSE)).child(err.clone()));
         }
@@ -2413,7 +2643,7 @@ impl ZakolandApp {
                 .flex_row()
                 .gap_2()
                 .child(
-                    primary_button("btn-offline-submit", Some(Icon::Play), if register { "Załóż i graj" } else { "Zaloguj" })
+                    primary_button("btn-offline-submit", Some(Icon::Play), if self.offline_checking { "Sprawdzam…" } else if register { "Załóż i graj" } else { "Zaloguj" })
                         .on_click(cx.listener(|app, _, _, cx| {
                             app.submit_offline_login();
                             cx.notify();
@@ -2609,7 +2839,7 @@ impl ZakolandApp {
             .occlude()
             .flex()
             .flex_col()
-            .bg(alpha(0x05040a, 0xf0))
+            .bg(alpha(0x0c0907, 0xf0))
             .child(
                 div()
                     .flex()
@@ -2805,10 +3035,12 @@ impl Render for ZakolandApp {
         let page: AnyElement = match self.tab {
             NavTab::Home => self.view_home(cx).into_any_element(),
             other => {
+                // the page's width: window minus the 44 px side padding, at most 1240 px
+                let width = (f32::from(window.viewport_size().width) - 88.0).clamp(300.0, 1240.0);
                 let inner = match other {
-                    // the page's width: window minus the 44 px side padding, at most 1240 px
-                    NavTab::Screenshots => self.view_screenshots((f32::from(window.viewport_size().width) - 88.0).clamp(300.0, 1240.0), cx),
+                    NavTab::Screenshots => self.view_screenshots(width, cx),
                     NavTab::Mods => self.view_custom_mods(cx),
+                    NavTab::Streams => self.view_streams(width, window.viewport_size().height.into(), cx),
                     _ => self.view_settings(cx),
                 };
                 div()
@@ -2868,14 +3100,18 @@ impl Render for ZakolandApp {
         let mut root = div()
             .id("root")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 if app.offline_key(&ev.keystroke, cx) {
                     cx.notify();
                     return;
                 }
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        if app.lightbox.is_some() {
+                        if app.creator_prompt.is_some() {
+                            app.answer_creator(None);
+                        } else if app.player.is_some() && window.is_fullscreen() {
+                            window.toggle_fullscreen();
+                        } else if app.lightbox.is_some() {
                             app.lightbox = None;
                         } else if app.logs_modal_open {
                             app.logs_modal_open = false;
@@ -2917,7 +3153,11 @@ impl Render for ZakolandApp {
         if home {
             root = root.child(fireflies(anim, 18, 1400.0, 900.0, GOLD));
         }
-        root = root.child(self.view_topbar(cx)).child(content);
+        // A full-screen launcher with a stream on shows nothing but the stream.
+        root = match &self.player {
+            Some(player) if window.is_fullscreen() => root.child(div().absolute().inset_0().child(player.clone())),
+            _ => root.child(self.view_topbar(cx)).child(content),
+        };
 
         if self.account_menu_open && self.signed_in() {
             root = root.child(self.view_account_menu(cx));
@@ -2932,7 +3172,9 @@ impl Render for ZakolandApp {
                 }
             }
         }
-        if self.login_modal_open {
+        if let Some(prompt) = &self.creator_prompt {
+            root = root.child(self.view_creator_modal(prompt, cx));
+        } else if self.login_modal_open {
             root = root.child(self.view_login_modal(cx));
         } else if self.logs_modal_open {
             root = root.child(self.view_logs_modal(cx));

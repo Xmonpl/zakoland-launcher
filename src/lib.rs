@@ -1,7 +1,9 @@
 pub mod art;
 pub mod assets;
 pub mod changelog;
+pub mod community;
 pub mod core;
+pub mod creators;
 pub mod custom_mods;
 pub mod diagnostics;
 pub mod discord_presence;
@@ -26,3 +28,7 @@ pub mod ui_kit;
 pub mod ui_views;
 pub mod visuals;
 pub mod winpath;
+mod emotes;
+mod stream_player;
+mod twitch_chat;
+mod video;

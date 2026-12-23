@@ -28,6 +28,7 @@ pub enum NavTab {
     Home,
     Screenshots,
     Mods,
+    Streams,
     Settings,
 }
 
@@ -37,6 +38,7 @@ impl NavTab {
             NavTab::Home => "Graj",
             NavTab::Screenshots => "Zrzuty ekranu",
             NavTab::Mods => "Mody",
+            NavTab::Streams => "Streamy",
             NavTab::Settings => "Ustawienia",
         }
     }
@@ -46,12 +48,20 @@ impl NavTab {
             NavTab::Home => "Graj",
             NavTab::Screenshots => "Zrzuty",
             NavTab::Mods => "Mody",
+            NavTab::Streams => "Streamy",
             NavTab::Settings => "Ustawienia",
         }
     }
 }
 
 pub enum UiEvent {
+    Opening(u64),
+    Live(Option<crate::community::Directory>),
+    StreamPreview(String, Arc<Image>),
+    StreamAvatar(String, Option<Arc<Image>>),
+    Whitelist(String, u64),
+    CreatorPrompt(crate::creators::Prompt),
+    OfflineChecked(u64, Result<MinecraftProfile, String>),
     Status(String),
     Progress(u32, u32),
     ServerStatus(String),
@@ -133,6 +143,10 @@ pub struct ZakolandApp {
     pub prev_tab: NavTab,
     pub status_text: String,
     pub server_status_text: String,
+    pub opens_at: u64,
+    pub channels: crate::community::Directory,
+    pub stream_status: Option<bool>,
+    pub stream_avatars: std::collections::HashMap<String, Option<Arc<Image>>>,
     pub server_info: Option<ServerStatusInfo>,
     // Scenery & hero carousel
     pub art: Vec<PathBuf>,
@@ -140,6 +154,8 @@ pub struct ZakolandApp {
     pub hero_prev: Option<usize>,
     pub hero_gen: u64,
     pub hero_ticks: u64,
+    portrait_source: Option<(PathBuf, bool)>,
+    pub portrait: Option<Arc<Image>>,
     pub splash_until: Option<Instant>,
     pub notice_text: Option<String>,
     pub busy: bool,
@@ -149,6 +165,7 @@ pub struct ZakolandApp {
     pub session_deferred: bool,
     pub account_menu_open: bool,
     // Device login modal
+    pub creator_prompt: Option<crate::creators::Prompt>,
     pub login_modal_open: bool,
     pub login_code: Option<String>,
     pub login_url: Option<String>,
@@ -158,6 +175,9 @@ pub struct ZakolandApp {
     pub login_offline: bool,
     pub offline_name: String,
     pub offline_password: String,
+    pub offline_code: String,
+    pub offline_checking: bool,
+    offline_attempt: u64,
     pub offline_register: bool,
     pub offline_focus: Option<OfflineField>,
     pub offline_error: Option<String>,
@@ -196,6 +216,10 @@ pub struct ZakolandApp {
     // Running game
     pub running_game: Option<Arc<Mutex<RunningGame>>>,
     pub discord_running: Option<Arc<AtomicBool>>,
+    /// Channel the player is watching in the Streamy tab.
+    pub(crate) player: Option<Entity<crate::stream_player::Player>>,
+    /// Channel the in-game Twitch window was opened with; stays set after the player closes that window.
+    pub autoplay: Option<String>,
     /// Set when the game starts and the player asked for the launcher to get out of the way.
     pub minimize_requested: bool,
     /// The "report saved, will retry" toast is shown once, not on every 30 s retry.
@@ -210,6 +234,7 @@ pub struct ZakolandApp {
 pub enum OfflineField {
     Name,
     Password,
+    Code,
 }
 
 impl ZakolandApp {
@@ -228,6 +253,7 @@ impl ZakolandApp {
 
         let start_tab = match std::env::var("ZAKOLAND_START_TAB").as_deref() {
             Ok("mods") => NavTab::Mods,
+            Ok("streams") => NavTab::Streams,
             _ => NavTab::Home,
         };
         let preview_mods = if std::env::var("ZAKOLAND_START_TAB").as_deref() == Ok("mods") {
@@ -342,12 +368,18 @@ impl ZakolandApp {
             prev_tab: start_tab,
             status_text: "Zaloguj się, żeby zagrać.".to_string(),
             server_status_text: "Sprawdzanie statusu serwera…".to_string(),
+            opens_at: 0,
+            channels: Default::default(),
+            stream_status: None,
+            stream_avatars: Default::default(),
             server_info: None,
             art: Vec::new(),
             hero_slide: 0,
             hero_prev: None,
             hero_gen: 0,
             hero_ticks: 0,
+            portrait_source: None,
+            portrait: None,
             splash_until: None,
             notice_text: None,
             busy: false,
@@ -355,6 +387,7 @@ impl ZakolandApp {
             launch_pending: false,
             session_deferred: false,
             account_menu_open: false,
+            creator_prompt: None,
             login_modal_open: false,
             login_code: None,
             login_url: None,
@@ -363,6 +396,9 @@ impl ZakolandApp {
             login_offline: false,
             offline_name: String::new(),
             offline_password: String::new(),
+            offline_code: String::new(),
+            offline_checking: false,
+            offline_attempt: 0,
             offline_register: false,
             offline_focus: None,
             offline_error: None,
@@ -395,6 +431,8 @@ impl ZakolandApp {
             mod_icons: std::collections::HashMap::new(),
             running_game: None,
             discord_running: None,
+            player: None,
+            autoplay: None,
             minimize_requested: false,
             crash_retry_noticed: false,
             tx,
@@ -449,6 +487,12 @@ impl ZakolandApp {
             app.check_launcher_update();
         }
 
+        // Closing the launcher during the game must not leave the Twitch window it opened.
+        cx.on_release(|_, cx| {
+            crate::stream_player::stop_quiet(cx);
+        })
+        .detach();
+
         // Background tick loop for UI events & game process monitoring
         cx.spawn(async move |this, cx| {
             let mut tick_count: u64 = 0;
@@ -458,6 +502,10 @@ impl ZakolandApp {
                 let should_continue = this.update(cx, |app, cx| {
                     app.drain_events(cx);
                     app.tick_ui(cx);
+                    if tick_count % 10 == 0 && app.opens_at != 0 {
+                        if crate::community::remaining(app.opens_at) == 0 { app.opens_at = 0; }
+                        cx.notify();
+                    }
                     if tick_count % 20 == 0 {
                         app.check_running_game(cx);
                     }
@@ -475,7 +523,26 @@ impl ZakolandApp {
         app
     }
 
+    fn check_whitelist(&self) {
+        let Some(profile) = self.account.profile.clone() else { return };
+        let api = crate::custom_mods::extract_api_base(&self.services.manifest_url);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Some(entry) = crate::community::whitelist(&api, &profile) {
+                let _ = tx.send(UiEvent::Whitelist(profile.id, entry));
+            }
+        });
+    }
+
     pub fn refresh_services(&self) {
+        self.check_whitelist();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if let Some(end) = crate::community::opening() {
+                let _ = tx.send(UiEvent::Opening(end));
+            }
+            let _ = tx.send(UiEvent::Live(crate::community::directory()));
+        });
         if !self.services.server_status_url.is_empty() {
             let url = self.services.server_status_url.clone();
             let tx = self.tx.clone();
@@ -565,6 +632,7 @@ impl ZakolandApp {
         }
         if let Some((code, started_secs, secrets)) = exited_code {
             self.running_game = None;
+            self.sync_autoplay(cx);
             if let Some(flag) = self.discord_running.take() {
                 flag.store(false, Ordering::SeqCst);
             }
@@ -593,11 +661,78 @@ impl ZakolandApp {
         let mut changed = false;
         let mut trigger_play = false;
         let mut rebuild_thumbs = false;
+        let mut refresh_stream_images = false;
         let mut check_notifications = false;
         if let Ok(rx) = self.rx.lock() {
             while let Ok(ev) = rx.try_recv() {
                 changed = true;
                 match ev {
+                    UiEvent::Opening(end) => self.opens_at = end,
+                    UiEvent::Live(feed) => {
+                        self.stream_status = Some(feed.is_some());
+                        if let Some(mut feed) = feed {
+                            for channel in &mut feed.live {
+                                if let Some(old) = self.channels.live.iter().find(|c| c.login == channel.login) {
+                                    channel.preview = old.preview.clone();
+                                }
+                            }
+                            self.stream_avatars.retain(|url, _| feed.avatars().any(|current| current == url));
+                            self.channels = feed;
+                            refresh_stream_images = true;
+                        }
+                    }
+                    UiEvent::StreamAvatar(url, image) => {
+                        if let Some(slot) = self.stream_avatars.get_mut(&url) {
+                            if image.is_some() {
+                                *slot = image;
+                            } else {
+                                self.stream_avatars.remove(&url);
+                            }
+                        }
+                    }
+                    UiEvent::StreamPreview(login, image) => {
+                        if let Some(s) = self.channels.live.iter_mut().find(|s| s.login == login) {
+                            s.preview = Some(image);
+                        }
+                    }
+                    UiEvent::Whitelist(id, entry) => {
+                        if let Some(profile) = self.account.profile.as_ref().filter(|p| p.id == id && entry > 0) {
+                            let path = self.base.join(format!("whitelist-{}.txt", crate::microsoft::offline_uuid(&id)));
+                            let value = entry.to_string();
+                            if fs::read_to_string(&path).ok().as_ref() != Some(&value) {
+                                self.notice_text = Some(format!("{} jest na whiteliście Zakolandu! Twój dostęp został zatwierdzony.", profile.name));
+                                let _ = fs::write(path, value);
+                            }
+                        }
+                    }
+                    UiEvent::OfflineChecked(attempt, result) => {
+                        if !self.offline_checking || self.offline_attempt != attempt { continue; }
+                        self.offline_checking = false;
+                        match result {
+                            Err(error) => {
+                                self.offline_error = Some(error);
+                                self.offline_code.clear();
+                                self.offline_focus = Some(OfflineField::Code);
+                            }
+                            Ok(profile) => {
+                                self.status_text = format!("Cześć, {}!", profile.name);
+                                self.account.set_profile(&self.services.client_id, profile);
+                                self.account_face = None;
+                                self.session_deferred = false;
+                                self.offline_code.clear();
+                                self.offline_password.clear();
+                                self.offline_focus = None;
+                                self.login_offline = false;
+                                self.login_modal_open = false;
+                                check_notifications = true;
+                                trigger_play = std::mem::take(&mut self.launch_pending);
+                            }
+                        }
+                    }
+                    UiEvent::CreatorPrompt(prompt) => {
+                        self.creator_prompt = Some(prompt);
+                        self.status_text = "Wybierz twórcę lub pomiń ten krok.".into();
+                    }
                     UiEvent::Status(msg) => {
                         self.status_text = msg;
                     }
@@ -721,6 +856,9 @@ impl ZakolandApp {
                         self.manifest = Some(manifest);
                         self.status_text = "Gra wystartowała.".to_string();
                         self.minimize_requested = self.settings.minimize_on_play;
+                        if self.minimize_requested {
+                            self.player = None; // no sound from a minimized launcher
+                        }
                         if !self.services.discord_application_id.is_empty() {
                             if let Ok(g) = game_arc.lock() {
                                 let pid = g.child.id();
@@ -825,10 +963,13 @@ impl ZakolandApp {
                 }
             }
         }
+        if refresh_stream_images { self.load_stream_previews(); }
+        if changed { self.sync_autoplay(cx); }
         if rebuild_thumbs {
             self.rebuild_thumb_map();
         }
         if check_notifications {
+            self.check_whitelist();
             self.check_mod_notifications();
         }
         if trigger_play {
@@ -908,6 +1049,9 @@ impl ZakolandApp {
 
     /// Powrót z formularza non-premium do logowania Microsoft.
     pub fn show_microsoft_login(&mut self) {
+        self.offline_checking = false;
+        self.offline_code.clear();
+        self.offline_password.clear();
         self.login_offline = false;
         self.offline_focus = None;
         self.login_modal_open = false;
@@ -916,25 +1060,31 @@ impl ZakolandApp {
 
     /// Zapisuje konto non-premium. Hasło sprawdza proxy przy wejściu do gry (a przy nowym koncie zakłada konto).
     pub fn submit_offline_login(&mut self) {
+        if self.offline_checking { return; }
         let name = self.offline_name.trim().to_string();
         if let Err(e) = crate::microsoft::validate_offline_login(&name, &self.offline_password) {
             self.offline_error = Some(e.to_string());
             return;
         }
-        let profile = crate::microsoft::offline_profile(&name, &self.offline_password, self.offline_register);
-        self.account.set_profile(&self.services.client_id, profile);
-        self.session_deferred = false;
-        self.offline_password.clear();
-        self.offline_error = None;
-        self.offline_focus = None;
-        self.login_offline = false;
-        self.login_modal_open = false;
-        self.account_face = None;
-        self.status_text = format!("Cześć, {name}!");
-        if self.launch_pending {
-            self.launch_pending = false;
-            self.start_play();
+        let code = self.offline_code.trim().to_ascii_lowercase();
+        if code.len() != 32 || !code.bytes().all(|c| c.is_ascii_hexdigit()) {
+            self.offline_error = Some("Wklej 32-znakowy kod z zakładki Konto i Minecraft.".into());
+            return;
         }
+        let mut profile = crate::microsoft::offline_profile(&name, &self.offline_password, self.offline_register);
+        self.offline_attempt += 1;
+        self.offline_checking = true;
+        self.offline_error = None;
+        let attempt = self.offline_attempt;
+        let api = crate::custom_mods::extract_api_base(&self.services.manifest_url);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::session::check_offline(&api, &name, &code).map(|_| {
+                if let Some(credentials) = profile.offline.as_mut() { credentials.panel_code = code; }
+                profile
+            }).map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::OfflineChecked(attempt, result));
+        });
     }
 
     /// Klawiatura w formularzu non-premium: litery, Backspace, Tab, Enter, wklejanie (Cmd/Ctrl+V).
@@ -942,10 +1092,12 @@ impl ZakolandApp {
         let Some(field) = self.offline_focus.filter(|_| self.login_modal_open && self.login_offline) else {
             return false;
         };
+        if self.offline_checking && ks.key != "escape" { return true; }
         let paste = (ks.modifiers.platform || ks.modifiers.control) && ks.key == "v";
         let text = match field {
             OfflineField::Name => &mut self.offline_name,
             OfflineField::Password => &mut self.offline_password,
+            OfflineField::Code => &mut self.offline_code,
         };
         let limit = if field == OfflineField::Name { 16 } else { 128 };
         match ks.key.as_str() {
@@ -953,7 +1105,11 @@ impl ZakolandApp {
                 text.pop();
             }
             "tab" => {
-                self.offline_focus = Some(if field == OfflineField::Name { OfflineField::Password } else { OfflineField::Name });
+                self.offline_focus = Some(match field {
+                    OfflineField::Name => OfflineField::Password,
+                    OfflineField::Password => OfflineField::Code,
+                    OfflineField::Code => OfflineField::Name,
+                });
             }
             "enter" => {
                 self.submit_offline_login();
@@ -991,6 +1147,8 @@ impl ZakolandApp {
     }
 
     pub fn cancel_login(&mut self) {
+        self.offline_checking = false;
+        self.offline_code.clear();
         if let Some(flag) = self.login_cancel_flag.take() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -1002,7 +1160,24 @@ impl ZakolandApp {
         self.status_text = "Logowanie przerwane. Możesz spróbować ponownie.".to_string();
     }
 
+    pub fn answer_creator(&mut self, choice: Option<String>) {
+        let Some(prompt) = self.creator_prompt.take() else { return };
+        if let Some(slug) = choice {
+            self.settings.creators.insert(prompt.uuid, slug.clone());
+            if let Err(e) = save_settings(&self.base, &self.settings) {
+                self.notice_text = Some(format!("Nie udało się zapisać ustawień: {e}"));
+            }
+            let _ = prompt.reply.send(slug);
+        } else {
+            // Dropping the sender stops the waiting launch without recording a skip.
+            self.busy = false;
+            self.progress_val = 0.0;
+            self.status_text = "Anulowano uruchamianie gry.".into();
+        }
+    }
+
     pub fn start_play(&mut self) {
+        if crate::community::remaining(self.opens_at) > 0 { return; }
         if self.busy || self.is_game_running() {
             return;
         }
@@ -1017,6 +1192,7 @@ impl ZakolandApp {
         let cid = self.services.client_id.clone();
         let manifest_url = self.services.manifest_url.clone();
         let game_root = self.game_root.clone();
+        let creators = self.settings.creators.clone();
         let memory_gb = self.settings.memory_gb;
         let enabled_custom_mods = self.settings.enabled_custom_mods.clone();
         let current_custom_mods = self.custom_mods.clone();
@@ -1025,7 +1201,7 @@ impl ZakolandApp {
         let mut acct = self.account.clone();
 
         std::thread::spawn(move || {
-            let res = (|| -> anyhow::Result<(Manifest, usize, RunningGame)> {
+            let res = (|| -> anyhow::Result<Option<(Manifest, usize, RunningGame)>> {
                 let _ = tx.send(UiEvent::Status("Odświeżanie sesji Microsoft…".to_string()));
                 let profile = match acct.refresh(&cid) {
                     Ok(p) => {
@@ -1041,6 +1217,21 @@ impl ZakolandApp {
                         return Err(e);
                     }
                 };
+                let uuid = profile.id.replace('-', "").to_ascii_lowercase();
+                let mut creator = creators.get(&uuid).cloned();
+                if creator.is_none() {
+                    let _ = tx.send(UiEvent::Status("Pobieranie listy twórców…".into()));
+                    let choices = crate::creators::fetch(WEBSITE);
+                    if !choices.is_empty() {
+                        let (reply, answer) = std::sync::mpsc::channel();
+                        let prompt = crate::creators::Prompt { uuid, choices, reply };
+                        if tx.send(UiEvent::CreatorPrompt(prompt)).is_err() {
+                            return Ok(None);
+                        }
+                        let Ok(slug) = answer.recv() else { return Ok(None) };
+                        creator = Some(slug);
+                    }
+                }
                 let _ = tx.send(UiEvent::Status("Pobieranie manifestu paczki…".to_string()));
                 let manifest = fetch_manifest(&manifest_url)?;
                 let total_files = manifest.files.len() as u32;
@@ -1091,6 +1282,7 @@ impl ZakolandApp {
                 })?;
                 let _ = tx.send(UiEvent::Status("Łączenie z serwerem Zakoland…".to_string()));
                 let session = crate::session::SessionRequest {
+                    creator,
                     name: profile.name.clone(),
                     hwid: crate::hwid::collect(),
                     pack: manifest.version.clone(),
@@ -1099,11 +1291,12 @@ impl ZakolandApp {
                 let launcher_token = crate::session::request_token(&api_base, &profile, &session)?;
                 let running =
                     launch_game(&manifest, &game_root, &version_id, &java, &profile, memory_gb, &launcher_token)?;
-                Ok((manifest, count, running))
+                Ok(Some((manifest, count, running)))
             })();
             crate::fastio::flush();
             match res {
-                Ok((m, c, r)) => {
+                Ok(None) => return,
+                Ok(Some((m, c, r))) => {
                     let _ = tx.send(UiEvent::GameStarted(m, c, Arc::new(Mutex::new(r))));
                 }
                 Err(e) => {
@@ -1228,13 +1421,81 @@ impl ZakolandApp {
         self.request_thumbs();
     }
 
+    fn load_stream_previews(&mut self) {
+        if self.tab != NavTab::Streams { return; }
+        // A pending entry prevents duplicate requests during refresh and tab changes.
+        let mut missing = Vec::new();
+        for url in self.channels.avatars() {
+            if !self.stream_avatars.contains_key(url) {
+                self.stream_avatars.insert(url.clone(), None);
+                missing.push(url.clone());
+            }
+        }
+        if !missing.is_empty() {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                for url in missing {
+                    let image = crate::community::avatar(&url);
+                    if tx.send(UiEvent::StreamAvatar(url, image)).is_err() { break; }
+                }
+            });
+        }
+        if self.channels.live.is_empty() { return; }
+        let tx = self.tx.clone();
+        let logins: Vec<_> = self.channels.live.iter().map(|s| s.login.clone()).collect();
+        std::thread::spawn(move || {
+            for login in logins {
+                if let Some(image) = crate::community::preview(&login) {
+                    if tx.send(UiEvent::StreamPreview(login, image)).is_err() { break; }
+                }
+            }
+        });
+    }
+
+    /// Keeps one quiet Twitch window open while the game runs, if the player asked for it.
+    pub fn sync_autoplay(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.stream_autoplay || self.running_game.is_none() {
+            if self.autoplay.take().is_some() {
+                crate::stream_player::stop_quiet(cx);
+            }
+            return;
+        }
+        if let Some(login) = &self.autoplay {
+            // A window the player closed stays closed until the game ends.
+            if self.channels.live.iter().any(|s| &s.login == login) || !crate::stream_player::stop_quiet(cx) {
+                return;
+            }
+            self.autoplay = None;
+        }
+        if self.player.is_some() {
+            return;
+        }
+        if let Some(stream) = self.channels.live.first() {
+            crate::stream_player::play_quietly(&stream.login, cx);
+            self.autoplay = Some(stream.login.clone());
+        }
+    }
+
+    /// Plays a live channel in the Streamy tab; replaces the in-game window if it is open.
+    pub(crate) fn watch(&mut self, login: &str, cx: &mut Context<Self>) {
+        if !crate::video::NATIVE {
+            open_url(&crate::stream_player::channel_url(login));
+            return;
+        }
+        crate::stream_player::stop_quiet(cx);
+        self.player = Some(cx.new(|cx| crate::stream_player::Player::new(login, false, cx)));
+        cx.notify();
+    }
+
     pub fn set_tab(&mut self, tab: NavTab) {
         if self.tab != tab {
             self.prev_tab = self.tab;
             self.tab = tab;
+            self.load_stream_previews();
             self.account_menu_open = false;
             self.nav_gen += 1;
             self.lightbox = None;
+            self.player = None;
             if tab == NavTab::Screenshots {
                 self.reload_screenshots();
             }
@@ -1243,6 +1504,17 @@ impl ZakolandApp {
 
     /// Splash expiry and hero carousel auto-advance (called every 100 ms).
     pub fn tick_ui(&mut self, cx: &mut Context<Self>) {
+        // Reload on account/directory changes and after Minecraft exits, bypassing GPUI's path cache.
+        let source = self.account.profile.as_ref()
+            .and_then(|p| crate::visuals::portrait_path(&self.game_root, &p.id))
+            .map(|path| (path, self.running_game.is_some()));
+        if source != self.portrait_source {
+            self.portrait = source.as_ref()
+                .and_then(|(path, _)| crate::visuals::read_portrait(path))
+                .map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+            self.portrait_source = source;
+            cx.notify();
+        }
         if let Some(until) = self.splash_until {
             if Instant::now() >= until {
                 self.splash_until = None;

@@ -575,6 +575,11 @@ pub struct Settings {
     pub memory_gb: u32,
     pub animations: bool,
     pub minimize_on_play: bool,
+    /// Ciche okno Twitcha obok gry; włącza je gracz w zakładce Streamy.
+    #[serde(default)]
+    pub stream_autoplay: bool,
+    #[serde(default)]
+    pub creators: HashMap<String, String>,
     #[serde(default)]
     pub enabled_custom_mods: Vec<String>,
     /// Folder gry wybrany przez gracza; brak — `<data_dir>/game`.
@@ -614,6 +619,8 @@ pub fn load_settings(base: &Path) -> Settings {
         memory_gb: 4.min(maximum),
         animations: true,
         minimize_on_play: true,
+        stream_autoplay: false,
+        creators: HashMap::new(),
         enabled_custom_mods: Vec::new(),
         game_dir: None,
     };
@@ -628,6 +635,16 @@ pub fn load_settings(base: &Path) -> Settings {
             }
             if let Some(min_play) = map.get("minimize_on_play").and_then(|v| v.as_bool()) {
                 settings.minimize_on_play = min_play;
+            }
+            if let Some(autoplay) = map.get("stream_autoplay").and_then(|v| v.as_bool()) {
+                settings.stream_autoplay = autoplay;
+            }
+            if let Some(choices) = map.get("creators").and_then(|v| v.as_object()) {
+                for (id, value) in choices {
+                    if let Some(slug) = value.as_str().filter(|s| crate::creators::valid_slug(s)) {
+                        settings.creators.insert(id.clone(), slug.to_owned());
+                    }
+                }
             }
             if let Some(mods) = map.get("enabled_custom_mods").and_then(|v| v.as_array()) {
                 settings.enabled_custom_mods = mods.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();

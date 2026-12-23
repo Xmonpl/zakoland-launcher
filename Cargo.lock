@@ -6942,10 +6942,12 @@ dependencies = [
 
 [[package]]
 name = "zakoland-launcher"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "base64",
+ "core-foundation 0.10.0",
+ "core-video",
  "flate2",
  "gpui",
  "image",
@@ -6954,8 +6956,10 @@ dependencies = [
  "libc",
  "lzma-rs",
  "md-5",
+ "objc",
  "rand 0.8.8",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha1_smol",
@@ -6965,6 +6969,8 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "webpki-roots 1.0.11",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
  "winresource",
 ]

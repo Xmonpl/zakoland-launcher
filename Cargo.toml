@@ -1,6 +1,6 @@
 [package]
 name = "zakoland-launcher"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 description = "Zakoland Minecraft Roleplay Launcher (GPUI Edition)"
 
@@ -29,6 +29,8 @@ md-5 = "0.10"
 libc = ">=0.2.150, <0.2.190"
 rand = "0.8"
 regex = "1.11"
+# Czat Twitcha (src/twitch_chat.rs) po TLS; te same wersje, których używa ureq.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1_smol = "1.0"
@@ -38,6 +40,7 @@ tempfile = "3.10"
 ureq = { version = "2.10", features = ["json"] }
 url = "2.5"
 uuid = { version = "1.10", features = ["v4"] }
+webpki-roots = "1"
 
 # Windows Credential Manager for the Microsoft session and the non-premium account (src/secrets.rs).
 [target.'cfg(windows)'.dependencies]
@@ -53,3 +56,23 @@ winresource = "0.1"
 # „Integer Overflow in Grid::expand_rows”). Usunąć, gdy gpui przejdzie na taffy z grid >= 1.0.1.
 [patch.crates-io]
 grid = { path = "vendor/grid" }
+
+# Odtwarzacz transmisji (src/video.rs): systemowy dekoder wideo. Te same wersje, których używa gpui.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-video = "0.4.3"
+objc = "0.2.7"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Foundation",
+    "Graphics_DirectX_Direct3D11",
+    "Media_Core",
+    "Media_Playback",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+]

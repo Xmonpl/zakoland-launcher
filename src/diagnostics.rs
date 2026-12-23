@@ -44,11 +44,11 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     let user_path_re = Regex::new(r"(?i)(?:[A-Z]:[\\/]Users[\\/]|/Users/|/home/)[^\\/\s]+").unwrap();
     out = user_path_re.replace_all(&out, "~").into_owned();
 
-    let bearer_re = Regex::new(r#"(?i)(bearer\s+)[^\s,"']+"#).unwrap();
+    let bearer_re = Regex::new(r#"(?i)((?:bearer|offline)\s+)[^\s,"']+"#).unwrap();
     out = bearer_re.replace_all(&out, "${1}[REDACTED]").into_owned();
 
     let token_re = Regex::new(
-        r#"(?i)((?:access[_-]?token|refresh[_-]?token|client[_-]?secret|password|authorization|--accesstoken)["\s:=]+)[^\s,"']+"#,
+        r#"(?i)((?:access[_-]?token|refresh[_-]?token|client[_-]?secret|panel_code|password|authorization|--accesstoken)["\s:=]+)[^\s,"']+"#,
     )
     .unwrap();
     out = token_re.replace_all(&out, "${1}[REDACTED]").into_owned();
