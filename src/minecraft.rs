@@ -544,8 +544,19 @@ pub fn supports_quick_play(mc_version: &str) -> bool {
 /// Sterta: tylko -Xmx, domyślny G1. Próba z -Xms = -Xmx i ZGC (0.9.5) rezerwowała od razu całą stertę,
 /// a ZGC zapełnia ją przed sprzątaniem — na Macu 16 GB to wpędziło system w swap i dało większe spadki
 /// niż krótkie przerwy G1 (profil spark 2026-12-03).
-fn memory_jvm_args(memory_gb: u32) -> Vec<String> {
-    vec![format!("-Xmx{memory_gb}G")]
+/// Krótsze nagłówki obiektów i wspólne napisy (tak samo ustawia je Mojang) zmniejszają stertę o ok. 20%.
+/// Na komputerze z mniej niż 12 GB pamięci mała młoda generacja: G1 powiększa ją inaczej do ponad 1 GB, system wypycha
+/// ją do swapu, a sprzątanie czeka na dysk (Mac 8 GB: 17 przerw po 81 ms, profil spark 2026-12-24).
+fn memory_jvm_args(memory_gb: u32, physical_bytes: Option<u64>) -> Vec<String> {
+    let mut args = vec![
+        format!("-Xmx{memory_gb}G"),
+        "-XX:+UseCompactObjectHeaders".into(),
+        "-XX:+UseStringDeduplication".into(),
+    ];
+    if physical_bytes.is_some_and(|bytes| bytes < 12 << 30) {
+        args.push("-XX:MaxNewSize=384m".into());
+    }
+    args
 }
 
 /// Lżejsze ustawienia grafiki dla nowej instalacji. Istniejącego `options.txt` nigdy nie ruszamy.
@@ -698,7 +709,7 @@ pub fn launch_game(
 
     write_default_options(root)?;
 
-    let mut final_args: Vec<String> = memory_jvm_args(memory_gb);
+    let mut final_args: Vec<String> = memory_jvm_args(memory_gb, crate::system_info::physical_memory_bytes());
     for a in &raw_jvm_args {
         final_args.push(replace_vars(a));
     }
@@ -782,7 +793,9 @@ mod tests {
 
     #[test]
     fn heap_grows_on_demand_with_default_gc() {
-        assert_eq!(memory_jvm_args(8), vec!["-Xmx8G"]);
+        assert_eq!(memory_jvm_args(8, Some(16 << 30)),
+            vec!["-Xmx8G", "-XX:+UseCompactObjectHeaders", "-XX:+UseStringDeduplication"]);
+        assert_eq!(memory_jvm_args(4, Some(8 << 30)).last().unwrap(), "-XX:MaxNewSize=384m");
     }
 
     #[test]
