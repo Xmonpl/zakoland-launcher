@@ -232,8 +232,8 @@ pub struct ZakolandApp {
     pub discord_running: Option<Arc<AtomicBool>>,
     /// Channel the player is watching in the Streamy tab.
     pub(crate) player: Option<Entity<crate::stream_player::Player>>,
-    /// Channel the in-game Twitch window was opened with; stays set after the player closes that window.
-    pub autoplay: Option<String>,
+    /// The launcher owns at most one background stream, including when minimized.
+    pub(crate) background_stream: Option<crate::stream_player::BackgroundStream>,
     /// Set when the game starts and the player asked for the launcher to get out of the way.
     pub minimize_requested: bool,
     /// The "report saved, will retry" toast is shown once, not on every 30 s retry.
@@ -450,7 +450,7 @@ impl ZakolandApp {
             running_game: None,
             discord_running: None,
             player: None,
-            autoplay: None,
+            background_stream: None,
             minimize_requested: false,
             crash_retry_noticed: false,
             tx,
@@ -505,12 +505,6 @@ impl ZakolandApp {
             app.check_launcher_update();
         }
 
-        // Closing the launcher during the game must not leave the Twitch window it opened.
-        cx.on_release(|_, cx| {
-            crate::stream_player::stop_quiet(cx);
-        })
-        .detach();
-
         // Background tick loop for UI events & game process monitoring
         cx.spawn(async move |this, cx| {
             let mut tick_count: u64 = 0;
@@ -521,9 +515,12 @@ impl ZakolandApp {
                     app.drain_events(cx);
                     app.tick_ui(cx);
                     app.quote_when_still();
-                    if tick_count % 10 == 0 && app.opens_at != 0 {
-                        if crate::community::remaining(app.opens_at) == 0 { app.opens_at = 0; }
-                        cx.notify();
+                    if tick_count % 10 == 0 {
+                        let stream_changed = app.background_stream.as_mut().is_some_and(|stream| stream.update(cx));
+                        if app.opens_at != 0 || stream_changed {
+                            if crate::community::remaining(app.opens_at) == 0 { app.opens_at = 0; }
+                            cx.notify();
+                        }
                     }
                     if tick_count % 20 == 0 {
                         app.check_running_game(cx);
@@ -654,7 +651,6 @@ impl ZakolandApp {
         }
         if let Some((code, started_secs, secrets)) = exited_code {
             self.running_game = None;
-            self.sync_autoplay(cx);
             if let Some(flag) = self.discord_running.take() {
                 flag.store(false, Ordering::SeqCst);
             }
@@ -887,7 +883,7 @@ impl ZakolandApp {
                         self.status_text = "Gra wystartowała.".to_string();
                         self.minimize_requested = self.settings.minimize_on_play;
                         if self.minimize_requested {
-                            self.player = None; // no sound from a minimized launcher
+                            self.player = None; // resume muted playback after draining events
                         }
                         if !self.services.discord_application_id.is_empty() {
                             if let Ok(g) = game_arc.lock() {
@@ -995,8 +991,8 @@ impl ZakolandApp {
         }
         for event in shop_events { self.on_shop_event(event, cx); }
         if refresh_stream_images { self.load_stream_previews(); }
+        if changed { self.sync_background_stream(); }
         if !creator_avatars.is_empty() { self.load_avatars(creator_avatars); }
-        if changed { self.sync_autoplay(cx); }
         if rebuild_thumbs {
             self.rebuild_thumb_map();
         }
@@ -1508,39 +1504,47 @@ impl ZakolandApp {
         });
     }
 
-    /// Keeps one quiet Twitch window open while the game runs, if the player asked for it.
-    pub fn sync_autoplay(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.stream_autoplay || self.running_game.is_none() {
-            if self.autoplay.take().is_some() {
-                crate::stream_player::stop_quiet(cx);
-            }
-            return;
-        }
-        if let Some(login) = &self.autoplay {
-            // A window the player closed stays closed until the game ends.
-            if self.channels.live.iter().any(|s| &s.login == login) || !crate::stream_player::stop_quiet(cx) {
-                return;
-            }
-            self.autoplay = None;
-        }
-        if self.player.is_some() {
-            return;
-        }
-        if let Some(stream) = self.channels.live.first() {
-            crate::stream_player::play_quietly(&stream.login, cx);
-            self.autoplay = Some(stream.login.clone());
+    fn sync_background_stream(&mut self) {
+        if crate::video::NATIVE && self.player.is_none() {
+            // Without the player's consent there is nothing to choose from, which also stops a running stream.
+            let live = if self.settings.background_stream == Some(true) { self.channels.live.as_slice() } else { &[] };
+            crate::stream_player::BackgroundStream::sync(&mut self.background_stream, live);
         }
     }
 
-    /// Plays a live channel in the Streamy tab; replaces the in-game window if it is open.
+    /// The one-time question about background playback waits until nothing else needs the player.
+    pub(crate) fn asks_background_stream(&self) -> bool {
+        crate::video::NATIVE
+            && self.settings.background_stream.is_none()
+            && self.signed_in()
+            && self.splash_until.is_none()
+            && self.running_game.is_none()
+            && self.player.is_none()
+            && self.lightbox.is_none()
+    }
+
+    pub(crate) fn allow_background_stream(&mut self, allow: bool) {
+        self.settings.background_stream = Some(allow);
+        if crate::core::save_settings(&self.base, &self.settings).is_err() {
+            self.notice_text = Some("Nie udało się zapisać ustawień.".into());
+        }
+        self.sync_background_stream();
+    }
+
+    /// Manual playback takes priority over background playback.
     pub(crate) fn watch(&mut self, login: &str, cx: &mut Context<Self>) {
         if !crate::video::NATIVE {
             open_url(&crate::stream_player::channel_url(login));
             return;
         }
-        crate::stream_player::stop_quiet(cx);
-        self.player = Some(cx.new(|cx| crate::stream_player::Player::new(login, false, cx)));
+        self.background_stream = None;
+        self.player = Some(cx.new(|cx| crate::stream_player::Player::new(login, cx)));
         cx.notify();
+    }
+
+    pub(crate) fn close_player(&mut self) {
+        self.player = None;
+        self.sync_background_stream();
     }
 
     pub fn set_tab(&mut self, tab: NavTab) {
@@ -1551,7 +1555,7 @@ impl ZakolandApp {
             self.account_menu_open = false;
             self.nav_gen += 1;
             self.lightbox = None;
-            self.player = None;
+            self.close_player();
             if tab == NavTab::Shop { self.load_shop(); }
             if tab == NavTab::Screenshots {
                 self.reload_screenshots();

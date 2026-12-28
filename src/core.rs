@@ -575,9 +575,9 @@ pub struct Settings {
     pub memory_gb: u32,
     pub animations: bool,
     pub minimize_on_play: bool,
-    /// Ciche okno Twitcha obok gry; włącza je gracz w zakładce Streamy.
-    #[serde(default)]
-    pub stream_autoplay: bool,
+    /// Zgoda gracza na wyciszony stream w tle; brak — jeszcze nie odpowiedział i nic się nie odtwarza.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_stream: Option<bool>,
     #[serde(default)]
     pub creators: HashMap<String, String>,
     #[serde(default)]
@@ -619,7 +619,7 @@ pub fn load_settings(base: &Path) -> Settings {
         memory_gb: 4.min(maximum),
         animations: true,
         minimize_on_play: true,
-        stream_autoplay: false,
+        background_stream: None,
         creators: HashMap::new(),
         enabled_custom_mods: Vec::new(),
         game_dir: None,
@@ -636,9 +636,7 @@ pub fn load_settings(base: &Path) -> Settings {
             if let Some(min_play) = map.get("minimize_on_play").and_then(|v| v.as_bool()) {
                 settings.minimize_on_play = min_play;
             }
-            if let Some(autoplay) = map.get("stream_autoplay").and_then(|v| v.as_bool()) {
-                settings.stream_autoplay = autoplay;
-            }
+            settings.background_stream = map.get("background_stream").and_then(|v| v.as_bool());
             if let Some(choices) = map.get("creators").and_then(|v| v.as_object()) {
                 for (id, value) in choices {
                     if let Some(slug) = value.as_str().filter(|s| crate::creators::valid_slug(s)) {

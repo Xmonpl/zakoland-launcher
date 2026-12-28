@@ -1,20 +1,19 @@
-//! Twitch player drawn by the launcher itself: in the Streamy tab after a click, or in a small window
-//! beside the game when the player turned that on.
+//! Twitch playback in the Streamy tab or in the background without a window or chat.
 use crate::{
     assets::Icon,
-    community::valid_channel,
+    community::{Stream, valid_channel},
     net::api_agent,
     twitch_chat::Chat,
     ui::open_url,
     ui_kit::{GOLD, MUTED, alpha, ghost_button, icon_button},
-    video::{NATIVE, Video},
+    video::{Playback, Video},
 };
 use anyhow::Context as _;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, FontWeight, IntoElement, MouseButton, MouseMoveEvent, Render,
-    Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, linear_color_stop, linear_gradient, list,
-    point, prelude::*, px, rgb, size,
+    AnyElement, App, ClickEvent, Context, CursorStyle, FontWeight, IntoElement, MouseButton, MouseMoveEvent, Render,
+    Task, Window, div, linear_color_stop, linear_gradient, list, prelude::*, px, rgb,
 };
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const CHAT: f32 = 300.;
@@ -55,19 +54,91 @@ fn address(login: &str, lowest: bool) -> anyhow::Result<String> {
     lowest_quality(&list).map(str::to_string).context("Brak jakości wideo")
 }
 
-/// Address of the variant with the smallest bitrate that still has a picture.
+/// Compare pixel counts first. Bitrate only breaks ties between variants of the same size.
 fn lowest_quality(list: &str) -> Option<&str> {
-    let mut lines = list.lines();
-    let mut best: Option<(u64, &str)> = None;
-    while let Some(line) = lines.next() {
-        let Some(info) = line.strip_prefix("#EXT-X-STREAM-INF:").filter(|i| i.contains("RESOLUTION=")) else { continue };
-        let Some(rate) = info.split(',').find_map(|a| a.strip_prefix("BANDWIDTH=")?.parse().ok()) else { continue };
-        let Some(url) = lines.next().filter(|u| u.starts_with("https://")) else { continue };
-        if best.is_none_or(|(b, _)| rate < b) {
-            best = Some((rate, url));
+    let mut pending = None;
+    let mut best = None;
+    for line in list.lines().map(str::trim) {
+        if let Some(info) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let attr = |key| info.split(',').find_map(|part| part.trim().strip_prefix(key));
+            pending = attr("RESOLUTION=").and_then(|size| {
+                let (w, h) = size.split_once('x')?;
+                let pixels = u64::from(w.parse::<u32>().ok()?) * u64::from(h.parse::<u32>().ok()?);
+                let rate = attr("BANDWIDTH=").and_then(|r| r.parse().ok()).unwrap_or(u64::MAX);
+                (pixels > 0 && attr("VIDEO=") != Some("\"audio_only\"")).then_some((pixels, rate))
+            });
+        } else if !line.is_empty() && !line.starts_with('#') {
+            if let Some(rank) = pending.take() {
+                if line.starts_with("https://") && best.is_none_or(|(old, _)| rank < old) {
+                    best = Some((rank, line));
+                }
+            }
         }
     }
     best.map(|(_, url)| url)
+}
+
+/// A lookup can finish after a channel change. Only the current receiver can start playback.
+enum BackgroundState {
+    Pending,
+    Opening(mpsc::Receiver<anyhow::Result<String>>),
+    Playing(Playback),
+    RetryAt(Instant),
+}
+
+pub(crate) struct BackgroundStream {
+    pub login: String,
+    state: BackgroundState,
+}
+
+impl BackgroundStream {
+    fn lookup(login: &str, cx: &App) -> BackgroundState {
+        let login = login.to_owned();
+        let (tx, rx) = mpsc::channel();
+        cx.background_executor().spawn(async move {
+            let _ = tx.send(address(&login, true));
+        }).detach();
+        BackgroundState::Opening(rx)
+    }
+
+    /// Reordering the directory must not interrupt a channel that is still live.
+    pub fn sync(slot: &mut Option<Self>, live: &[Stream]) {
+        if let Some(current) = slot {
+            if live.iter().any(|s| s.login.eq_ignore_ascii_case(&current.login)) {
+                return;
+            }
+        }
+        *slot = live.first().map(|stream| Self {
+            login: stream.login.clone(),
+            state: BackgroundState::Pending,
+        });
+    }
+
+    /// The launcher polls this once a second, even when minimized. No frame pump is needed.
+    pub fn update(&mut self, cx: &App) -> bool {
+        use BackgroundState::*;
+        let retry = || RetryAt(Instant::now() + Duration::from_secs(30));
+        self.state = match &self.state {
+            Pending => Self::lookup(&self.login, cx),
+            Opening(rx) => match rx.try_recv() {
+                Ok(result) => result.and_then(|url| Playback::background(&url)).map(Playing).unwrap_or_else(|_| retry()),
+                Err(mpsc::TryRecvError::Disconnected) => retry(),
+                Err(mpsc::TryRecvError::Empty) => return false,
+            },
+            Playing(player) if player.failed() => retry(),
+            RetryAt(deadline) if Instant::now() >= *deadline => Self::lookup(&self.login, cx),
+            _ => return false,
+        };
+        true
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self.state {
+            BackgroundState::Pending | BackgroundState::Opening(_) => "Łączenie z Twitchem…",
+            BackgroundState::Playing(_) => "Bez dźwięku · najniższa rozdzielczość",
+            BackgroundState::RetryAt(_) => "Błąd połączenia · ponowimy próbę",
+        }
+    }
 }
 
 fn bar_opacity(still: Duration) -> f32 {
@@ -86,15 +157,12 @@ pub(crate) struct Player {
     mouse_moved: Instant,
     /// Opacity of the bar over the picture.
     bar: f32,
-    /// Not in the small in-game window, which has no room for it.
     chat: Option<Chat>,
     chat_hidden: bool,
-    /// Opened by the launcher during the game, not by the player.
-    quiet: bool,
 }
 
 impl Player {
-    pub fn new(login: &str, quiet: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(login: &str, cx: &mut Context<Self>) -> Self {
         // Ends with the player: update fails once the entity is gone.
         cx.spawn(async move |this, cx| {
             while this.update(cx, Self::tick).is_ok() {
@@ -117,13 +185,12 @@ impl Player {
             opening: None,
             failed: false,
             paused: false,
-            volume: if quiet { 0.01 } else { 0.5 },
+            volume: 0.5,
             muted: false,
             mouse_moved: Instant::now(),
             bar: 1.,
-            chat: (!quiet).then(|| Chat::open(login)),
+            chat: Some(Chat::open(login)),
             chat_hidden: false,
-            quiet,
         };
         player.play(cx);
         player
@@ -131,12 +198,12 @@ impl Player {
 
     fn play(&mut self, cx: &mut Context<Self>) {
         (self.paused, self.failed) = (false, false);
-        let (login, quiet) = (self.login.clone(), self.quiet);
-        let address = cx.background_executor().spawn(async move { address(&login, quiet) });
+        let login = self.login.clone();
+        let address = cx.background_executor().spawn(async move { address(&login, false) });
         self.opening = Some(cx.spawn(async move |this, cx| {
             let address = address.await;
             let _ = this.update(cx, |player, cx| {
-                player.video = address.and_then(|url| Video::open(&url, player.heard(), quiet)).ok();
+                player.video = address.and_then(|url| Video::open(&url, player.heard())).ok();
                 player.failed = player.video.is_none();
                 cx.notify();
             });
@@ -224,7 +291,7 @@ impl Player {
                 .on_click(cx.listener(|p, _, _, cx| p.set_volume(p.volume, !p.muted, cx))))
             .child(self.view_volume(cx))
             .child(div().w(px(42.)).text_sm().child(format!("{:.0}%", self.heard() * 100.)))
-            .when(!self.quiet && !stopped, |bar| {
+            .when(!stopped, |bar| {
                 bar.child(div().flex_shrink_0().rounded_md().px_2().py_1().bg(rgb(0xc63546)).text_xs()
                     .font_weight(FontWeight::BOLD).text_color(rgb(0xffffff)).child("NA ŻYWO"))
             })
@@ -235,10 +302,8 @@ impl Player {
                     .on_click(cx.listener(|p, _, _, cx| { p.chat_hidden = !p.chat_hidden; cx.notify(); })))
             })
             .child(ghost_button("player-twitch", Some(Icon::External), "Twitch").on_click(move |_, _, _| open_url(&url)))
-            .when(!self.quiet, |bar| {
-                bar.child(icon_button("player-full", if full { Icon::Close } else { Icon::Maximize }, 34.)
-                    .on_click(|_, window, _| window.toggle_fullscreen()))
-            })
+            .child(icon_button("player-full", if full { Icon::Close } else { Icon::Maximize }, 34.)
+                .on_click(|_, window, _| window.toggle_fullscreen()))
     }
 
     fn view_chat(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -261,7 +326,7 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (full, quiet) = (window.is_fullscreen(), self.quiet);
+        let full = window.is_fullscreen();
         let picture = self.video.as_ref().and_then(Video::view);
         // without a picture there is nothing to uncover
         let bar = if picture.is_some() { self.bar } else { 1. };
@@ -276,12 +341,10 @@ impl Render for Player {
         let screen = div()
             .id("player-screen").relative().flex_1().min_w_0().h_full().flex().items_center().justify_center().bg(rgb(0x000000))
             .on_mouse_move(cx.listener(|p, _, _, _| p.mouse_moved = Instant::now()))
-            .when(!quiet, |screen| {
-                screen.on_click(|e: &ClickEvent, window, _| {
-                    if e.click_count() == 2 {
-                        window.toggle_fullscreen();
-                    }
-                })
+            .on_click(|e: &ClickEvent, window, _| {
+                if e.click_count() == 2 {
+                    window.toggle_fullscreen();
+                }
             })
             .when(full && bar == 0., |screen| screen.cursor(CursorStyle::None))
             .child(picture)
@@ -289,35 +352,6 @@ impl Render for Player {
         let chat = self.chat.as_ref().filter(|_| !self.chat_hidden).map(|chat| self.view_chat(chat, cx));
         div().size_full().flex().bg(rgb(0x17100c)).text_color(rgb(0xffdb94)).child(screen).children(chat)
     }
-}
-
-fn quiet_window(cx: &App) -> Option<WindowHandle<Player>> {
-    cx.windows().iter().find_map(|w| w.downcast::<Player>())
-}
-
-/// Opens the small in-game window: 1% volume, lowest quality, never takes the focus from the game.
-pub(crate) fn play_quietly(login: &str, cx: &mut App) {
-    if !NATIVE || quiet_window(cx).is_some() {
-        return;
-    }
-    let area = size(px(480.), px(270.));
-    let mut bounds = Bounds::centered(None, area, cx);
-    if let Some(display) = cx.primary_display() {
-        bounds.origin = display.bounds().bottom_right() - point(area.width + px(24.), area.height + px(72.));
-    }
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(area),
-        focus: false,
-        titlebar: Some(TitlebarOptions { title: Some("Zakoland · Twitch".into()), ..Default::default() }),
-        ..Default::default()
-    };
-    let _ = cx.open_window(options, |_, cx| cx.new(|cx| Player::new(login, true, cx)));
-}
-
-/// Closes the in-game window; false when it is not open (closed or replaced by the player).
-pub(crate) fn stop_quiet(cx: &mut App) -> bool {
-    quiet_window(cx).is_some_and(|handle| handle.update(cx, |_, window, _| window.remove_window()).is_ok())
 }
 
 #[cfg(test)]
@@ -341,5 +375,50 @@ mod tests {
         assert_eq!(lowest_quality(list), Some("https://a/160"));
         assert_eq!(lowest_quality("#EXTM3U\n"), None);
         assert!(address("../zly", false).is_err());
+    }
+
+    #[test]
+    fn resolution_precedes_bitrate_and_audio_is_never_selected() {
+        let list = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x360
+https://a/360
+#EXT-X-STREAM-INF:BANDWIDTH=300,RESOLUTION=284x160
+https://a/160-high
+#EXT-X-STREAM-INF:RESOLUTION=284x160,BANDWIDTH=200
+# comment
+https://a/160-low
+#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1x1,VIDEO="audio_only"
+https://a/audio
+#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=0x0
+https://a/invalid
+#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1x1
+http://a/insecure"#;
+        assert_eq!(lowest_quality(list), Some("https://a/160-low"));
+        assert_eq!(lowest_quality("#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://a/audio"), None);
+    }
+
+    #[test]
+    fn background_keeps_one_live_channel_until_it_goes_offline() {
+        let mut streams: Vec<Stream> = serde_json::from_value(serde_json::json!([
+            {"login":"first","name":"First","title":"RP","viewers":12},
+            {"login":"second","name":"Second","title":"RP","viewers":5}
+        ])).unwrap();
+        let mut slot = None;
+        BackgroundStream::sync(&mut slot, &streams);
+        assert_eq!(slot.as_ref().unwrap().login, "first");
+        let (tx, rx) = mpsc::channel();
+        slot.as_mut().unwrap().state = BackgroundState::Opening(rx);
+
+        streams.reverse();
+        streams[1].login = "FIRST".into();
+        BackgroundStream::sync(&mut slot, &streams);
+        assert!(matches!(slot.as_ref().unwrap().state, BackgroundState::Opening(_)));
+        assert_eq!(slot.as_ref().unwrap().login, "first");
+
+        BackgroundStream::sync(&mut slot, &streams[..1]);
+        assert_eq!(slot.as_ref().unwrap().login, "second");
+        assert!(tx.send(Ok("late reply".into())).is_err());
+        BackgroundStream::sync(&mut slot, &[]);
+        assert!(slot.is_none());
     }
 }

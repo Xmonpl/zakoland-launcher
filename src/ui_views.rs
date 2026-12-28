@@ -199,7 +199,7 @@ impl ZakolandApp {
         (&self.account.profile.as_ref()?.id == id).then(|| format!("{exp} pkt EXP"))
     }
 
-    fn signed_in(&self) -> bool {
+    pub(crate) fn signed_in(&self) -> bool {
         self.account.profile.is_some()
     }
 
@@ -1170,7 +1170,7 @@ impl ZakolandApp {
         div().flex().flex_col().gap_4()
             .child(div().flex().items_center().gap_4()
                 .child(ghost_button("player-back", Some(Icon::ChevronLeft), "Wszystkie streamy")
-                    .on_click(cx.listener(|app, _, _, cx| { app.player = None; cx.notify(); })))
+                    .on_click(cx.listener(|app, _, _, cx| { app.close_player(); cx.notify(); })))
                 .child(self.stream_avatar(name, stream.and_then(|s| s.avatar.as_ref())))
                 .child(about)
                 .children(stream.map(|s| div().flex().gap_2().items_center().text_sm().text_color(rgb(MUTED))
@@ -1186,19 +1186,20 @@ impl ZakolandApp {
         if let Some(player) = &self.player {
             return self.view_player(player, width, height, cx);
         }
-        let autoplay = self.settings.stream_autoplay;
-        let toggle = panel().id("btn-toggle-autoplay").flex_shrink_0().w(px(370.)).p_4().cursor_pointer()
+        let allowed = self.settings.background_stream == Some(true);
+        let about = match &self.background_stream {
+            Some(stream) => format!("{} · {}", stream.login, stream.status()),
+            None => "Jeden live bez dźwięku i w najniższej jakości, dopóki launcher jest włączony. Zużywa łącze.".to_string(),
+        };
+        let toggle = panel().id("btn-toggle-background").flex_shrink_0().w(px(370.)).p_4().cursor_pointer()
             .flex().items_center().gap_4()
             .hover(|s| s.border_color(alpha(GOLD, 0x65)))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                .child(div().text_sm().font_weight(FontWeight::BOLD).child("Stream podczas gry"))
-                .child(div().text_xs().text_color(rgb(MUTED))
-                    .child("Po starcie gry otwiera małe okno z transmisją, bardzo cicho i w najniższej jakości.")))
-            .child(switch(self.anim_on(), "sw-autoplay", autoplay))
-            .on_click(cx.listener(|app, _, _, cx| {
-                app.settings.stream_autoplay = !app.settings.stream_autoplay;
-                let _ = save_settings(&app.base, &app.settings);
-                app.sync_autoplay(cx);
+                .child(div().text_sm().font_weight(FontWeight::BOLD).child("Stream w tle"))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(about)))
+            .child(switch(self.anim_on(), "sw-background", allowed))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.allow_background_stream(!allowed);
                 cx.notify();
             }));
         let mut page = div().flex().flex_col().gap_5().child(div().flex().items_end().justify_between().gap_6()
@@ -1206,7 +1207,7 @@ impl ZakolandApp {
                 self.anim_on(), self.nav_gen, "TWITCH  /  ZAKOLAND", "Streamy twórców",
                 "Wybierz kanał, żeby obejrzeć transmisję. Lista odświeża się co 30 sekund.",
             ))
-            .child(toggle));
+            .when(crate::video::NATIVE, |header| header.child(toggle)));
         let message = match &self.stream_status {
             StreamStatus::Loading => Some("Sprawdzamy, kto teraz nadaje…".to_string()),
             StreamStatus::Failed(error) if !self.channels.live.is_empty() || !self.channels.offline.is_empty() => {
@@ -2452,6 +2453,25 @@ impl ZakolandApp {
         self.scrim().child(dialog).into_any_element()
     }
 
+    fn view_background_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dialog = panel().w(px(500.0)).p_6().flex().flex_col().gap_4()
+            .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).child("Odtwarzać streamy w tle?"))
+            .child(div().text_sm().line_height(px(21.)).text_color(rgb(MUTED))
+                .child("Launcher może odtwarzać w tle transmisję jednego z twórców Zakolandu: bez dźwięku, bez okna i w najniższej jakości. Działa, dopóki launcher jest włączony, także podczas gry i po zminimalizowaniu."))
+            .child(div().text_sm().line_height(px(21.)).text_color(rgb(MUTED))
+                .child("Zużywa to łącze internetowe i trochę mocy komputera. Zmienisz to w każdej chwili w zakładce Streamy."))
+            .child(div().flex().justify_end().gap_3()
+                .child(ghost_button("background-no", None, "Nie").on_click(cx.listener(|app, _, _, cx| {
+                    app.allow_background_stream(false);
+                    cx.notify();
+                })))
+                .child(primary_button("background-yes", None, "Tak, odtwarzaj").on_click(cx.listener(|app, _, _, cx| {
+                    app.allow_background_stream(true);
+                    cx.notify();
+                }))));
+        self.scrim().child(dialog).into_any_element()
+    }
+
     fn view_login_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let anim = self.anim_on();
         let mut code_row = div().flex().flex_row().gap_2();
@@ -3155,6 +3175,8 @@ impl Render for ZakolandApp {
                             app.changelog_modal_open = false;
                         } else if app.custom_mod_modal_open {
                             app.custom_mod_modal_open = false;
+                        } else if app.asks_background_stream() {
+                            app.allow_background_stream(false);
                         } else {
                             app.account_menu_open = false;
                         }
@@ -3220,6 +3242,8 @@ impl Render for ZakolandApp {
             root = root.child(self.view_custom_mod_modal(cx));
         } else if let Some(purchase) = self.view_purchase(cx) {
             root = root.child(purchase);
+        } else if self.asks_background_stream() {
+            root = root.child(self.view_background_modal(cx));
         }
         if self.splash_until.is_some() && anim {
             root = root.child(self.view_splash());

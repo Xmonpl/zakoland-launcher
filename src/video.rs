@@ -5,11 +5,11 @@
 pub(crate) const NATIVE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 #[cfg(target_os = "macos")]
-pub(crate) use mac::Video;
+pub(crate) use mac::{Playback, Video};
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub(crate) use none::Video;
+pub(crate) use none::{Playback, Video};
 #[cfg(target_os = "windows")]
-pub(crate) use win::Video;
+pub(crate) use win::{Playback, Video};
 
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)] // from the macros of objc 0.2
@@ -41,9 +41,13 @@ mod mac {
         fn CACurrentMediaTime() -> f64;
     }
 
-    pub(crate) struct Video {
+    pub(crate) struct Playback {
         player: StrongPtr,
         item: StrongPtr,
+    }
+
+    pub(crate) struct Video {
+        playback: Playback,
         output: StrongPtr,
         frame: Option<CVPixelBuffer>,
     }
@@ -53,11 +57,51 @@ mod mac {
         Ok(unsafe { msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()] })
     }
 
-    impl Video {
-        pub fn open(url: &str, volume: f32, _small: bool) -> anyhow::Result<Self> {
+    impl Playback {
+        fn open(url: &str, volume: f32, output: Option<&StrongPtr>) -> anyhow::Result<Self> {
             autoreleasepool(|| unsafe {
                 let url: *mut Object = msg_send![class!(NSURL), URLWithString: string(url)?];
                 anyhow::ensure!(!url.is_null(), "Zły adres transmisji");
+                let item: *mut Object = msg_send![class!(AVPlayerItem), playerItemWithURL: url];
+                let item = StrongPtr::retain(item);
+                if let Some(output) = output {
+                    let _: () = msg_send![*item, addOutput: **output];
+                }
+                let player: *mut Object = msg_send![class!(AVPlayer), playerWithPlayerItem: *item];
+                let player = StrongPtr::retain(player);
+                if output.is_none() {
+                    let _: () = msg_send![*player, setMuted: YES];
+                }
+                let _: () = msg_send![*player, setVolume: volume];
+                let _: () = msg_send![*player, play];
+                Ok(Self { player, item })
+            })
+        }
+
+        pub fn background(url: &str) -> anyhow::Result<Self> {
+            Self::open(url, 0., None)
+        }
+
+        pub fn failed(&self) -> bool {
+            const FAILED: isize = 2; // AVPlayerItemStatusFailed
+            let status: isize = unsafe { msg_send![*self.item, status] };
+            status == FAILED
+        }
+    }
+
+    impl Drop for Playback {
+        fn drop(&mut self) {
+            let nothing: *mut Object = std::ptr::null_mut();
+            unsafe {
+                let _: () = msg_send![*self.player, pause];
+                let _: () = msg_send![*self.player, replaceCurrentItemWithPlayerItem: nothing];
+            }
+        }
+    }
+
+    impl Video {
+        pub fn open(url: &str, volume: f32) -> anyhow::Result<Self> {
+            autoreleasepool(|| unsafe {
                 // The only format GPUI's surface accepts (kCVPixelBufferPixelFormatTypeKey, ...MetalCompatibilityKey).
                 let format: *mut Object =
                     msg_send![class!(NSNumber), numberWithUnsignedInt: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange];
@@ -67,25 +111,17 @@ mod mac {
                 let _: () = msg_send![attributes, setObject: metal forKey: string("MetalCompatibility")?];
                 let output: *mut Object = msg_send![class!(AVPlayerItemVideoOutput), alloc];
                 let output = StrongPtr::new(msg_send![output, initWithPixelBufferAttributes: attributes]);
-                let item: *mut Object = msg_send![class!(AVPlayerItem), playerItemWithURL: url];
-                let item = StrongPtr::retain(item);
-                let _: () = msg_send![*item, addOutput: *output];
-                let player: *mut Object = msg_send![class!(AVPlayer), playerWithPlayerItem: *item];
-                let player = StrongPtr::retain(player);
-                let _: () = msg_send![*player, setVolume: volume];
-                let _: () = msg_send![*player, play];
-                Ok(Video { player, item, output, frame: None })
+                let playback = Playback::open(url, volume, Some(&output))?;
+                Ok(Video { playback, output, frame: None })
             })
         }
 
         pub fn set_volume(&self, volume: f32) {
-            let _: () = unsafe { msg_send![*self.player, setVolume: volume] };
+            let _: () = unsafe { msg_send![*self.playback.player, setVolume: volume] };
         }
 
         pub fn failed(&self) -> bool {
-            const FAILED: isize = 2; // AVPlayerItemStatusFailed
-            let status: isize = unsafe { msg_send![*self.item, status] };
-            status == FAILED
+            self.playback.failed()
         }
 
         /// Takes the picture due now; false when it is still the previous one.
@@ -111,13 +147,7 @@ mod mac {
             Some(surface(frame).size_full().object_fit(ObjectFit::Contain).into_any_element())
         }
 
-        pub fn close(self, _: &mut App) {
-            let nothing: *mut Object = std::ptr::null_mut();
-            unsafe {
-                let _: () = msg_send![*self.player, pause];
-                let _: () = msg_send![*self.player, replaceCurrentItemWithPlayerItem: nothing];
-            }
-        }
+        pub fn close(self, _: &mut App) {}
     }
 }
 
@@ -219,9 +249,50 @@ mod win {
         }
     }
 
-    pub(crate) struct Video {
+    pub(crate) struct Playback {
         player: MediaPlayer,
         failed: Arc<AtomicBool>,
+    }
+
+    impl Playback {
+        fn new() -> anyhow::Result<Self> {
+            let player = MediaPlayer::new()?;
+            let failed = Arc::new(AtomicBool::new(false));
+            let failure = failed.clone();
+            player.MediaFailed(&TypedEventHandler::new(move |_, _| {
+                failure.store(true, Ordering::SeqCst);
+                Ok(())
+            }))?;
+            Ok(Self { player, failed })
+        }
+
+        fn play(&self, url: &str) -> anyhow::Result<()> {
+            self.player.SetSource(&MediaSource::CreateFromUri(&Uri::CreateUri(&HSTRING::from(url))?)?)?;
+            self.player.Play()?;
+            Ok(())
+        }
+
+        pub fn background(url: &str) -> anyhow::Result<Self> {
+            let playback = Self::new()?;
+            playback.player.SetIsMuted(true)?;
+            playback.player.SetVolume(0.)?;
+            playback.play(url)?;
+            Ok(playback)
+        }
+
+        pub fn failed(&self) -> bool {
+            self.failed.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for Playback {
+        fn drop(&mut self) {
+            let _ = self.player.Close();
+        }
+    }
+
+    pub(crate) struct Video {
+        playback: Playback,
         latest: Arc<Mutex<Option<Vec<u8>>>>,
         size: (u32, u32),
         frame: Option<Arc<RenderImage>>,
@@ -230,13 +301,13 @@ mod win {
     }
 
     impl Video {
-        pub fn open(url: &str, volume: f32, small: bool) -> anyhow::Result<Self> {
+        pub fn open(url: &str, volume: f32) -> anyhow::Result<Self> {
             // shortcut: every stream is scaled to 16:9 and at most 720p; read NaturalVideoWidth if someone streams in 4:3
-            let size = if small { (480, 270) } else { (1280, 720) };
+            let size = (1280, 720);
             let screen = Screen::new(size.0, size.1)?;
             let latest = Arc::new(Mutex::new(None));
-            let failed = Arc::new(AtomicBool::new(false));
-            let player = MediaPlayer::new()?;
+            let playback = Playback::new()?;
+            let player = &playback.player;
             player.SetIsVideoFrameServerEnabled(true)?;
             player.SetVolume(volume.into())?;
             let frames = latest.clone();
@@ -245,22 +316,16 @@ mod win {
                 *frames.lock().unwrap_or_else(|e| e.into_inner()) = Some(pixels);
                 Ok(())
             }))?;
-            let failure = failed.clone();
-            player.MediaFailed(&TypedEventHandler::new(move |_, _| {
-                failure.store(true, Ordering::SeqCst);
-                Ok(())
-            }))?;
-            player.SetSource(&MediaSource::CreateFromUri(&Uri::CreateUri(&HSTRING::from(url))?)?)?;
-            player.Play()?;
-            Ok(Video { player, failed, latest, size, frame: None, previous: None })
+            playback.play(url)?;
+            Ok(Video { playback, latest, size, frame: None, previous: None })
         }
 
         pub fn set_volume(&self, volume: f32) {
-            let _ = self.player.SetVolume(volume.into());
+            let _ = self.playback.player.SetVolume(volume.into());
         }
 
         pub fn failed(&self) -> bool {
-            self.failed.load(Ordering::SeqCst)
+            self.playback.failed()
         }
 
         pub fn next_frame(&mut self, cx: &mut App) -> bool {
@@ -281,7 +346,7 @@ mod win {
         }
 
         pub fn close(self, cx: &mut App) {
-            let _ = self.player.Close();
+            drop(self.playback);
             for image in [self.previous, self.frame].into_iter().flatten() {
                 cx.drop_image(image, None);
             }
@@ -293,10 +358,21 @@ mod win {
 mod none {
     use gpui::{AnyElement, App};
 
+    pub(crate) enum Playback {}
+
+    impl Playback {
+        pub fn background(_: &str) -> anyhow::Result<Self> {
+            anyhow::bail!("Brak systemowego odtwarzacza")
+        }
+        pub fn failed(&self) -> bool {
+            true
+        }
+    }
+
     pub(crate) enum Video {}
 
     impl Video {
-        pub fn open(_: &str, _: f32, _: bool) -> anyhow::Result<Self> {
+        pub fn open(_: &str, _: f32) -> anyhow::Result<Self> {
             anyhow::bail!("Brak systemowego odtwarzacza")
         }
         pub fn set_volume(&self, _: f32) {}

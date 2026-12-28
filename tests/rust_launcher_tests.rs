@@ -16,7 +16,7 @@ use zakoland_launcher::version::VERSION;
 
 #[test]
 fn test_version_and_semver() {
-    assert_eq!(VERSION, "0.13.3");
+    assert_eq!(VERSION, "0.13.4");
     assert_eq!(version_tuple("0.8.3").unwrap(), (0, 8, 3));
     assert_eq!(version_tuple("v1.2.3").unwrap(), (1, 2, 3));
     assert!(version_tuple("01.2.3").is_err());
@@ -52,17 +52,22 @@ fn test_settings_roundtrip_and_memory_limits() {
     let def = load_settings(tmp.path());
     assert!(def.animations);
     assert!(def.minimize_on_play);
-    assert!(!def.stream_autoplay);
+    assert_eq!(def.background_stream, None, "no background stream before the player agrees");
 
     std::fs::write(tmp.path().join("settings.json"), r#"{"animations":false}"#).unwrap();
     let old = load_settings(tmp.path());
     assert!(!old.animations && old.creators.is_empty());
+    for value in [true, false] {
+        let legacy = serde_json::json!({"animations":false, "stream_autoplay":value});
+        std::fs::write(tmp.path().join("settings.json"), legacy.to_string()).unwrap();
+        assert_eq!(load_settings(tmp.path()), old);
+    }
     let custom = Settings {
         creators: [("a".into(), "jan-rp".into()), ("b".into(), String::new())].into(),
         memory_gb: 4.min(max_gb),
         animations: false,
         minimize_on_play: false,
-        stream_autoplay: true,
+        background_stream: Some(true),
         enabled_custom_mods: vec!["test_mod".to_string()],
         game_dir: Some(tmp.path().join("gra")),
     };
@@ -71,7 +76,9 @@ fn test_settings_roundtrip_and_memory_limits() {
     assert_eq!(loaded.creators, custom.creators);
     assert!(!loaded.animations);
     assert!(!loaded.minimize_on_play);
-    assert!(loaded.stream_autoplay);
+    assert_eq!(loaded.background_stream, Some(true));
+    save_settings(tmp.path(), &Settings { background_stream: Some(false), ..custom.clone() }).unwrap();
+    assert_eq!(load_settings(tmp.path()).background_stream, Some(false));
     assert_eq!(loaded.enabled_custom_mods, vec!["test_mod".to_string()]);
     assert_eq!(loaded.game_dir, Some(tmp.path().join("gra")));
     assert_eq!(zakoland_launcher::core::game_root(tmp.path(), &loaded), tmp.path().join("gra"));
