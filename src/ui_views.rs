@@ -1187,16 +1187,13 @@ impl ZakolandApp {
             return self.view_player(player, width, height, cx);
         }
         let allowed = self.settings.background_stream == Some(true);
-        let about = match &self.background_stream {
-            Some(stream) => format!("{} · {}", stream.login, stream.status()),
-            None => "Jeden live bez dźwięku i w najniższej jakości, dopóki launcher jest włączony. Zużywa łącze.".to_string(),
-        };
         let toggle = panel().id("btn-toggle-background").flex_shrink_0().w(px(370.)).p_4().cursor_pointer()
             .flex().items_center().gap_4()
             .hover(|s| s.border_color(alpha(GOLD, 0x65)))
             .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                 .child(div().text_sm().font_weight(FontWeight::BOLD).child("Stream w tle"))
-                .child(div().text_xs().text_color(rgb(MUTED)).child(about)))
+                .child(div().text_xs().text_color(rgb(MUTED))
+                    .child("Jeden live bez dźwięku i w najniższej jakości, dopóki launcher jest włączony. Zużywa łącze.")))
             .child(switch(self.anim_on(), "sw-background", allowed))
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.allow_background_stream(!allowed);

@@ -131,14 +131,6 @@ impl BackgroundStream {
         };
         true
     }
-
-    pub fn status(&self) -> &'static str {
-        match self.state {
-            BackgroundState::Pending | BackgroundState::Opening(_) => "Łączenie z Twitchem…",
-            BackgroundState::Playing(_) => "Bez dźwięku · najniższa rozdzielczość",
-            BackgroundState::RetryAt(_) => "Błąd połączenia · ponowimy próbę",
-        }
-    }
 }
 
 fn bar_opacity(still: Duration) -> f32 {
