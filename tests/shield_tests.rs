@@ -26,6 +26,15 @@ fn parses_proof_challenge_page() {
     assert!(c.probe.starts_with("617;p,250"));
 }
 
+/// Since 27.12.2026 psHost puts a fallback function after the config, in the same script.
+#[test]
+fn parses_a_page_with_code_after_the_config() {
+    let page = PAGE.replacen("}};</script>", "}};\nfunction psLost(){var m=C.m;document.body.className=\"fail\"}</script>", 1);
+    assert_ne!(page, PAGE);
+    assert_eq!(parse_challenge(&page), parse_challenge(PAGE));
+    assert!(parse_challenge(&page).is_some());
+}
+
 #[test]
 fn ignores_pages_that_are_not_a_challenge() {
     assert!(parse_challenge("<html><body>Not found</body></html>").is_none());
@@ -196,6 +205,34 @@ fn passes_the_shield_and_reuses_the_cookie() {
     );
 }
 
+fn blocked_directory_message(header: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api/streams", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let req = read_req(&mut stream).unwrap();
+        assert_eq!(req.path, "/api/streams");
+        respond(&mut stream, "403 Forbidden", header, "<html>Verification</html>");
+    });
+    let err = zakoland_launcher::net::api_agent(5).get(&url).call().unwrap_err();
+    server.join().unwrap();
+    assert!(zakoland_launcher::shield::is_blocked(&err));
+    zakoland_launcher::shield::explain(err).to_string()
+}
+
+#[test]
+fn captcha_header_needs_no_recognizable_html() {
+    let message = blocked_directory_message("x-psshield: captcha\r\n");
+    assert!(message.contains("captcha"), "{message}");
+}
+
+#[test]
+fn unrecognized_verification_page_is_not_reported_as_captcha() {
+    let message = blocked_directory_message("x-psshield: challenge\r\n");
+    assert!(message.contains("HTTP 403") && message.contains("nie rozpoznaje"), "{message}");
+    assert!(!message.contains("captcha"));
+}
+
 #[test]
 fn captcha_challenge_fails_with_a_clear_message() {
     let (base, solves, _) = mock_shield("captcha");
@@ -246,4 +283,12 @@ fn live_zakoland_behind_the_shield() {
         assert_eq!(h.join().unwrap(), Ok(200));
     }
     println!("8 files in {:?}", started.elapsed());
+}
+
+/// The home page has no exception in the shield, so this goes through the current challenge page.
+#[test]
+#[ignore]
+fn live_challenge_page_is_still_recognized() {
+    let response = zakoland_launcher::net::api_agent(30).get("https://zakoland.pl/").call().map_err(zakoland_launcher::shield::explain).unwrap();
+    assert_eq!(response.status(), 200);
 }

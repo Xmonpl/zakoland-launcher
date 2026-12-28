@@ -57,9 +57,15 @@ impl NavTab {
     }
 }
 
+pub enum StreamStatus {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
 pub enum UiEvent {
     Opening(u64),
-    Live(Option<crate::community::Directory>),
+    Live(Result<crate::community::Directory, String>),
     StreamPreview(String, Arc<Image>),
     StreamAvatar(String, Option<Arc<Image>>),
     Membership(String, crate::community::Membership),
@@ -149,7 +155,7 @@ pub struct ZakolandApp {
     pub server_status_text: String,
     pub opens_at: u64,
     pub channels: crate::community::Directory,
-    pub stream_status: Option<bool>,
+    pub stream_status: StreamStatus,
     pub stream_avatars: std::collections::HashMap<String, Option<Arc<Image>>>,
     pub server_info: Option<ServerStatusInfo>,
     // Scenery & hero carousel
@@ -379,7 +385,7 @@ impl ZakolandApp {
             server_status_text: "Sprawdzanie statusu serwera…".to_string(),
             opens_at: 0,
             channels: Default::default(),
-            stream_status: None,
+            stream_status: StreamStatus::Loading,
             stream_avatars: Default::default(),
             server_info: None,
             art: Vec::new(),
@@ -686,20 +692,19 @@ impl ZakolandApp {
                 changed = true;
                 match ev {
                     UiEvent::Opening(end) => self.opens_at = end,
-                    UiEvent::Live(feed) => {
-                        self.stream_status = Some(feed.is_some());
-                        if let Some(mut feed) = feed {
-                            for channel in &mut feed.live {
-                                if let Some(old) = self.channels.live.iter().find(|c| c.login == channel.login) {
-                                    channel.preview = old.preview.clone();
-                                }
+                    UiEvent::Live(Err(message)) => self.stream_status = StreamStatus::Failed(message),
+                    UiEvent::Live(Ok(mut feed)) => {
+                        self.stream_status = StreamStatus::Ready;
+                        for channel in &mut feed.live {
+                            if let Some(old) = self.channels.live.iter().find(|c| c.login == channel.login) {
+                                channel.preview = old.preview.clone();
                             }
-                            let prompt = self.creator_prompt.as_ref();
-                            self.stream_avatars.retain(|url, _| feed.avatars().any(|current| current == url)
-                                || prompt.is_some_and(|p| p.choices.iter().any(|c| c.avatar.as_ref() == Some(url))));
-                            self.channels = feed;
-                            refresh_stream_images = true;
                         }
+                        let prompt = self.creator_prompt.as_ref();
+                        self.stream_avatars.retain(|url, _| feed.avatars().any(|current| current == url)
+                            || prompt.is_some_and(|p| p.choices.iter().any(|c| c.avatar.as_ref() == Some(url))));
+                        self.channels = feed;
+                        refresh_stream_images = true;
                     }
                     UiEvent::StreamAvatar(url, image) => {
                         if let Some(slot) = self.stream_avatars.get_mut(&url) {

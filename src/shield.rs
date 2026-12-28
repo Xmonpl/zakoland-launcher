@@ -47,16 +47,16 @@ pub struct Challenge {
 }
 
 pub fn parse_challenge(html: &str) -> Option<Challenge> {
-    static CFG: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     static DIFF: OnceLock<Regex> = OnceLock::new();
     static PROBE: OnceLock<Regex> = OnceLock::new();
-    let cfg = CFG.get_or_init(|| Regex::new(r"var C=(\{.*?\});\s*</script>").unwrap());
     let token = TOKEN.get_or_init(|| Regex::new(r#"C\.t="([A-Za-z0-9_\-.=+/]+)""#).unwrap());
     let diff = DIFF.get_or_init(|| Regex::new(r"C\.d=(\d+)").unwrap());
     let probe = PROBE.get_or_init(|| Regex::new(r#"C\.p="([0-9a-z,;.\-]*)""#).unwrap());
 
-    let cfg: serde_json::Value = serde_json::from_str(cfg.captures(html)?.get(1)?.as_str()).ok()?;
+    // Reads exactly one JSON object; whatever script follows it does not matter.
+    let (_, cfg) = html.split_once("var C=")?;
+    let cfg = serde_json::Deserializer::from_str(cfg).into_iter::<serde_json::Value>().next()?.ok()?;
     Some(Challenge {
         token: token.captures(html)?.get(1)?.as_str().to_string(),
         difficulty: diff.captures(html)?.get(1)?.as_str().parse().ok()?,
@@ -261,7 +261,8 @@ enum Failure {
     Captcha,
     Vpn,
     Expired,
-    /// Unknown page format, wrong answer, network trouble…
+    UnknownPage,
+    /// Wrong answer, network trouble…
     Other(String),
 }
 
@@ -271,6 +272,7 @@ impl Failure {
             Failure::Captcha => "captcha",
             Failure::Vpn => "vpn",
             Failure::Expired => "expired",
+            Failure::UnknownPage => "unknown-page",
             Failure::Other(_) => "failed",
         }
     }
@@ -336,6 +338,10 @@ fn verify(origin: &Origin, challenge: &Challenge) -> Result<(), Failure> {
 /// Reads the challenge page and gets through it, unless another thread already did for this origin
 /// while we waited (the cookies we would send now differ from the ones that were challenged).
 fn pass(origin: &Origin, response: Response, challenged_cookies: Option<String>) -> Result<(), Failure> {
+    // CAPTCHA pages need human input and may have no parseable challenge in the HTML.
+    if response.header(SHIELD_HEADER).is_some_and(|kind| kind.eq_ignore_ascii_case("captcha")) {
+        return Err(Failure::Captcha);
+    }
     let mut page = String::new();
     response
         .into_reader()
@@ -348,7 +354,7 @@ fn pass(origin: &Origin, response: Response, challenged_cookies: Option<String>)
             return Ok(());
         }
     }
-    let challenge = parse_challenge(&page).ok_or_else(|| Failure::Other("nieznany format strony weryfikacji".into()))?;
+    let challenge = parse_challenge(&page).ok_or(Failure::UnknownPage)?;
     verify(origin, &challenge)
 }
 
@@ -430,6 +436,9 @@ pub fn explain(err: ureq::Error) -> anyhow::Error {
     if let ureq::Error::Status(_, r) = &err {
         if r.header(SHIELD_HEADER).is_some() {
             let text = match r.header(REASON_HEADER) {
+                Some("unknown-page") => {
+                    "Serwer odrzucił żądanie (HTTP 403). Launcher nie rozpoznaje strony weryfikacji psShield."
+                }
                 Some("captcha") => {
                     "Ochrona serwera (psShield) wymaga teraz przepisania kodu z obrazka (captcha), czego launcher nie potrafi. Spróbuj ponownie za kilka minut."
                 }

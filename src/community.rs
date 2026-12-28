@@ -80,10 +80,25 @@ impl Streams {
     }
 }
 
-pub fn directory() -> Option<Directory> {
-    let feed = api_agent(10).get(&format!("{WEBSITE}/api/streams")).call().ok()?
-        .into_json::<Streams>().ok()?;
-    (feed.configured != Some(false)).then(|| feed.partners())
+pub fn directory() -> Result<Directory, String> {
+    let response = api_agent(10).get(&format!("{WEBSITE}/api/streams")).call().map_err(|err| {
+        if crate::shield::is_blocked(&err) {
+            return crate::shield::explain(err).to_string();
+        }
+        match err {
+            ureq::Error::Status(code, _) => format!("Serwer Zakolandu zwrócił błąd HTTP {code} przy pobieraniu listy transmisji."),
+            ureq::Error::Transport(_) => "Nie udało się połączyć z serwerem Zakolandu.".into(),
+        }
+    })?;
+    read_directory(response)
+}
+
+fn read_directory(response: ureq::Response) -> Result<Directory, String> {
+    let feed = response.into_json::<Streams>().map_err(|_| "Serwer zwrócił nieprawidłową listę transmisji.")?;
+    if feed.configured == Some(false) {
+        return Err("Integracja z Twitchem nie jest skonfigurowana na serwerze Zakolandu.".into());
+    }
+    Ok(feed.partners())
 }
 
 pub(crate) fn avatar_url(url: &str) -> bool {
@@ -153,6 +168,14 @@ pub fn membership(api: &str, profile: &MinecraftProfile) -> Option<Membership> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_empty_directory_is_distinct_from_a_failed_refresh() {
+        let response = |body| ureq::Response::new(200, "OK", body).unwrap();
+        assert!(read_directory(response(r#"{"live":[]}"#)).unwrap().live.is_empty());
+        assert!(read_directory(response(r#"{"live":[],"configured":false}"#)).is_err());
+        assert!(read_directory(response("<html>error</html>")).is_err());
+    }
+
     #[test]
     fn countdown_does_not_wrap_or_underflow() {
         assert_eq!(remaining(1), 0);

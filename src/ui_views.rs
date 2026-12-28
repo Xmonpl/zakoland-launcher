@@ -11,7 +11,7 @@ use crate::core::save_settings;
 use crate::screenshots::ScreenshotEntry;
 use crate::self_update::start_install;
 use crate::system_info::memory_limits;
-use crate::ui::{DISCORD, NavTab, WEBSITE, ZakolandApp, copy_to_clipboard, open_path, open_url};
+use crate::ui::{DISCORD, NavTab, StreamStatus, WEBSITE, ZakolandApp, copy_to_clipboard, open_path, open_url};
 use crate::ui_kit::*;
 use crate::ui_kit::fill;
 use crate::version::VERSION;
@@ -408,7 +408,7 @@ impl ZakolandApp {
                             .group_hover(group, |s| s.text_color(rgb(TEXT)))
                             .child(t.nav_label()),
                     )
-                    .when(t == NavTab::Streams && !self.channels.live.is_empty(), |tab| {
+                    .when(t == NavTab::Streams && matches!(self.stream_status, StreamStatus::Ready) && !self.channels.live.is_empty(), |tab| {
                         tab.relative().child(div().absolute().top(px(-5.)).right(px(-2.))
                             .flex().justify_center().items_center().rounded_full().min_w(px(18.)).px_1().h(px(18.))
                             .bg(rgb(0xc63546)).text_color(rgb(0xffffff)).text_xs().font_weight(FontWeight::BOLD)
@@ -1174,7 +1174,10 @@ impl ZakolandApp {
                 .child(self.stream_avatar(name, stream.and_then(|s| s.avatar.as_ref())))
                 .child(about)
                 .children(stream.map(|s| div().flex().gap_2().items_center().text_sm().text_color(rgb(MUTED))
-                    .child(icon(Icon::Users, 16., rgb(GOLD))).child(s.viewers.to_string()))))
+                    .child(icon(Icon::Users, 16., rgb(GOLD))).child(match self.stream_status {
+                        StreamStatus::Failed(_) => format!("{} (ostatni odczyt)", s.viewers),
+                        _ => s.viewers.to_string(),
+                    }))))
             .child(panel().w_full().h(px(video)).overflow_hidden().child(player.clone()))
     }
 
@@ -1204,12 +1207,16 @@ impl ZakolandApp {
                 "Wybierz kanał, żeby obejrzeć transmisję. Lista odświeża się co 30 sekund.",
             ))
             .child(toggle));
-        if self.stream_status != Some(true) || self.channels.live.is_empty() {
-            let message = match self.stream_status {
-                None => "Sprawdzamy, kto teraz nadaje…",
-                Some(false) => "Nie udało się odświeżyć listy. Spróbujemy ponownie za chwilę.",
-                Some(true) => "Teraz nikt nie transmituje Zakolandu.",
-            };
+        let message = match &self.stream_status {
+            StreamStatus::Loading => Some("Sprawdzamy, kto teraz nadaje…".to_string()),
+            StreamStatus::Failed(error) if !self.channels.live.is_empty() || !self.channels.offline.is_empty() => {
+                Some(format!("{error} Poniżej widać dane z ostatniego udanego odświeżenia."))
+            }
+            StreamStatus::Failed(error) => Some(error.clone()),
+            StreamStatus::Ready if self.channels.live.is_empty() => Some("Teraz nikt nie transmituje Zakolandu.".into()),
+            StreamStatus::Ready => None,
+        };
+        if let Some(message) = message {
             page = page.child(panel().p_6().text_color(rgb(MUTED)).child(message));
         }
         if let [stream] = self.channels.live.as_slice() {
