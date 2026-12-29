@@ -11,6 +11,7 @@ use crate::core::save_settings;
 use crate::screenshots::ScreenshotEntry;
 use crate::self_update::start_install;
 use crate::system_info::memory_limits;
+use crate::text_edit::byte;
 use crate::ui::{DISCORD, NavTab, StreamStatus, WEBSITE, ZakolandApp, copy_to_clipboard, open_path, open_url};
 use crate::ui_kit::*;
 use crate::ui_kit::fill;
@@ -2616,7 +2617,48 @@ impl ZakolandApp {
     /// Formularz konta non-premium: nick, hasło, „Mam konto” / „Nowe konto”.
     fn view_offline_login(&self, cx: &mut Context<Self>) -> Div {
         let field = |id: &'static str, label: &'static str, value: String, focused: bool, which: crate::ui::OfflineField, placeholder: &'static str| {
-            let empty = value.is_empty();
+            let shown = if value.is_empty() && !focused { placeholder.to_string() } else { value.clone() };
+            let caret = self.offline_caret;
+            let range = if focused { caret.range() } else { 0..0 };
+            let bytes = byte(&value, range.start)..byte(&value, range.end);
+            let text = StyledText::new(shown).with_highlights((!bytes.is_empty()).then(|| (bytes, HighlightStyle {
+                background_color: Some(alpha(GOLD, 0x60).into()),
+                ..Default::default()
+            })));
+            // Numer znaku pod myszą; poza tekstem — jego bliższy koniec.
+            let layout = text.layout().clone();
+            let hit = {
+                let value = value.clone();
+                move |position: Point<Pixels>| {
+                    let height = layout.line_height();
+                    let inside = point(position.x - layout.bounds().left(), height / 2.0);
+                    let at = layout.line_layout_for_index(0).map_or(0, |line| {
+                        let (Ok(at) | Err(at)) = line.closest_index_for_position(inside, height);
+                        at
+                    });
+                    value.char_indices().take_while(|(i, _)| *i < at).count()
+                }
+            };
+            let layout = text.layout().clone();
+            let at = byte(&value, caret.at);
+            let app = cx.entity();
+            let drag = hit.clone();
+            // shortcut: pole nie przewija się w bok, dołożyć, gdy hasła zaczną się nie mieścić (~50 znaków).
+            let overlay = canvas(|_, _, _| (), move |bounds, _, window, _| {
+                let x = layout.position_for_index(at).map_or(bounds.left(), |p| p.x);
+                window.paint_quad(gpui::fill(Bounds::new(point(x, bounds.center().y - px(9.0)), size(px(2.0), px(18.0))), rgb(GOLD)));
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if !phase.bubble() || !app.read(cx).offline_drag { return; }
+                    app.update(cx, |app, cx| {
+                        if e.pressed_button == Some(MouseButton::Left) {
+                            app.offline_caret.move_to(drag(e.position), true);
+                        } else {
+                            app.offline_drag = false;
+                        }
+                        cx.notify();
+                    });
+                });
+            });
             div()
                 .flex()
                 .flex_col()
@@ -2626,6 +2668,7 @@ impl ZakolandApp {
                     div()
                         .id(id)
                         .cursor_text().overflow_hidden()
+                        .relative()
                         .h(px(42.0))
                         .px_3()
                         .flex()
@@ -2636,11 +2679,22 @@ impl ZakolandApp {
                         .border_1()
                         .border_color(if focused { alpha(GOLD, 0xc0) } else { alpha(0xffffff, 0x1c) })
                         .text_sm()
-                        .text_color(rgb(if empty { DIM } else { TEXT }))
-                        .child(if empty && !focused { placeholder.to_string() } else { value })
-                        .when(focused, |el| el.child(div().w(px(2.0)).h(px(18.0)).ml(px(1.0)).bg(rgb(GOLD))))
-                        .on_click(cx.listener(move |app, _, window, cx| {
+                        .whitespace_nowrap()
+                        .text_color(rgb(if value.is_empty() { DIM } else { TEXT }))
+                        .child(text)
+                        .when(focused, |el| el.child(overlay.absolute().left_3().top_0().h_full().w(px(0.0))))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |app, e: &MouseDownEvent, window, cx| {
+                            // Pierwsze kliknięcie trafia w tekst zastępczy, a nie w wartość.
+                            let at = if value.is_empty() { 0 } else { hit(e.position) };
+                            let same = app.offline_focus == Some(which);
                             app.offline_focus = Some(which);
+                            app.offline_drag = true;
+                            if e.click_count > 1 {
+                                app.offline_caret = crate::text_edit::Caret::all(&value);
+                                app.offline_drag = false;
+                            } else {
+                                app.offline_caret.move_to(at, same && e.modifiers.shift);
+                            }
                             window.focus(&app.focus_handle);
                             cx.notify();
                         })),
@@ -2666,7 +2720,7 @@ impl ZakolandApp {
         let hint = if register {
             "Użyj nicku zatwierdzonego przez administrację. Przy pierwszym wejściu serwer zarejestruje hasło i poprosi o weryfikację Discord."
         } else {
-            "Kod znajdziesz w zakładce „Konto i Minecraft”. Hasło sprawdzi serwer przy wejściu do gry."
+            "Kod znajdziesz w zakładce „Konto i Minecraft”. Hasło sprawdzi serwer przy wejściu do gry, a jeśli konta jeszcze nie ma, założy je."
         };
         let mut col = div()
             .flex_1()
@@ -2680,7 +2734,7 @@ impl ZakolandApp {
             .child(mode)
             .child(field("offline-name", "NICK", self.offline_name.clone(), focus == Some(crate::ui::OfflineField::Name), crate::ui::OfflineField::Name, "np. Kowboj_Joe"))
             .child(field("offline-password", "HASŁO", masked, focus == Some(crate::ui::OfflineField::Password), crate::ui::OfflineField::Password, "co najmniej 8 znaków"))
-            .child(field("offline-code", "KOD Z PANELU", "•".repeat(self.offline_code.chars().count().min(32)),
+            .child(field("offline-code", "KOD Z PANELU", "•".repeat(self.offline_code.chars().count()),
                 focus == Some(crate::ui::OfflineField::Code), crate::ui::OfflineField::Code, "Wklej swój kod dostępu"))
             .child(div().text_xs().line_height(px(17.0)).text_color(rgb(MUTED)).child(hint))
             .child(div().id("offline-panel").cursor_pointer().text_sm().text_color(rgb(GOLD))

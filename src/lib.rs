@@ -22,6 +22,7 @@ pub mod self_update;
 pub mod session;
 pub mod shield;
 pub mod system_info;
+pub mod text_edit;
 pub mod ui;
 pub mod version;
 pub mod ui_kit;

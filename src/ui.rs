@@ -11,6 +11,7 @@ use crate::repair::repair_game;
 use crate::screenshots::{ScreenshotEntry, screenshot_files};
 use crate::self_update::{PreparedUpdate, is_packaged_install, prepare_update};
 use crate::system_info::memory_limits;
+use crate::text_edit::Caret;
 use crate::visuals::{build_thumbnails, cached_account_head, fetch_account_head};
 use gpui::prelude::*;
 use gpui::*;
@@ -194,6 +195,10 @@ pub struct ZakolandApp {
     offline_attempt: u64,
     pub offline_register: bool,
     pub offline_focus: Option<OfflineField>,
+    /// Kursor i zaznaczenie w polu z `offline_focus`.
+    pub offline_caret: Caret,
+    /// Trwa zaznaczanie myszą.
+    pub offline_drag: bool,
     pub offline_error: Option<String>,
     // Logs modal
     pub logs_modal_open: bool,
@@ -419,6 +424,8 @@ impl ZakolandApp {
             offline_attempt: 0,
             offline_register: false,
             offline_focus: None,
+            offline_caret: Caret::default(),
+            offline_drag: false,
             offline_error: None,
             logs_modal_open: false,
             changelog_modal_open: false,
@@ -738,6 +745,7 @@ impl ZakolandApp {
                                 self.offline_error = Some(error);
                                 self.offline_code.clear();
                                 self.offline_focus = Some(OfflineField::Code);
+                                self.offline_caret = Caret::default();
                             }
                             Ok(profile) => {
                                 self.status_text = format!("Cześć, {}!", profile.name);
@@ -1074,6 +1082,7 @@ impl ZakolandApp {
         self.login_offline = true;
         self.offline_error = None;
         self.offline_focus = Some(OfflineField::Name);
+        self.offline_caret = Caret::all(&self.offline_name);
     }
 
     /// Powrót z formularza non-premium do logowania Microsoft.
@@ -1116,29 +1125,35 @@ impl ZakolandApp {
         });
     }
 
-    /// Klawiatura w formularzu non-premium: litery, Backspace, Tab, Enter, wklejanie (Cmd/Ctrl+V).
+    pub fn offline_text(&mut self, field: OfflineField) -> &mut String {
+        match field {
+            OfflineField::Name => &mut self.offline_name,
+            OfflineField::Password => &mut self.offline_password,
+            OfflineField::Code => &mut self.offline_code,
+        }
+    }
+
+    /// Klawiatura w formularzu non-premium: pisanie, zaznaczanie, schowek, Tab, Enter i Esc.
     pub fn offline_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let Some(field) = self.offline_focus.filter(|_| self.login_modal_open && self.login_offline) else {
             return false;
         };
         if self.offline_checking && ks.key != "escape" { return true; }
-        let paste = (ks.modifiers.platform || ks.modifiers.control) && ks.key == "v";
-        let text = match field {
-            OfflineField::Name => &mut self.offline_name,
-            OfflineField::Password => &mut self.offline_password,
-            OfflineField::Code => &mut self.offline_code,
-        };
+        // Prawy Alt na Windowsie to Ctrl+Alt i pisze polskie znaki, więc nie jest skrótem.
+        let command = ks.modifiers.platform || (ks.modifiers.control && !ks.modifiers.alt);
         let limit = if field == OfflineField::Name { 16 } else { 128 };
-        match ks.key.as_str() {
-            "backspace" => {
-                text.pop();
-            }
+        let mut caret = self.offline_caret;
+        let text = self.offline_text(field);
+        let typed = match ks.key.as_str() {
             "tab" => {
-                self.offline_focus = Some(match field {
-                    OfflineField::Name => OfflineField::Password,
-                    OfflineField::Password => OfflineField::Code,
-                    OfflineField::Code => OfflineField::Name,
-                });
+                let next = match (field, ks.modifiers.shift) {
+                    (OfflineField::Name, false) | (OfflineField::Code, true) => OfflineField::Password,
+                    (OfflineField::Password, false) | (OfflineField::Name, true) => OfflineField::Code,
+                    (OfflineField::Code, false) | (OfflineField::Password, true) => OfflineField::Name,
+                };
+                self.offline_caret = Caret::all(self.offline_text(next));
+                self.offline_focus = Some(next);
+                return true;
             }
             "enter" => {
                 self.submit_offline_login();
@@ -1148,29 +1163,31 @@ impl ZakolandApp {
                 self.cancel_login();
                 return true;
             }
-            _ if paste => {
-                if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    for ch in clip.chars().filter(|c| !c.is_control()) {
-                        if text.chars().count() < limit {
-                            text.push(ch);
-                        }
-                    }
-                }
+            "a" if command => {
+                self.offline_caret = Caret::all(text);
+                return true;
             }
-            _ => {
-                if ks.modifiers.platform || ks.modifiers.control {
-                    return true;
+            key @ ("c" | "x") if command => {
+                // Hasło i kod są zasłonięte, więc nie trafiają do schowka.
+                let range = caret.range();
+                if field == OfflineField::Name && !range.is_empty() {
+                    let picked: String = text.chars().skip(range.start).take(range.len()).collect();
+                    cx.write_to_clipboard(ClipboardItem::new_string(picked));
+                    if key == "x" { caret.key(text, "delete", false, false); }
                 }
-                if let Some(ch) = ks.key_char.as_deref() {
-                    for c in ch.chars().filter(|c| !c.is_control()) {
-                        let ok = field == OfflineField::Password || c.is_ascii_alphanumeric() || c == '_';
-                        if ok && text.chars().count() < limit {
-                            text.push(c);
-                        }
-                    }
-                }
+                self.offline_caret = caret;
+                return true;
             }
-        }
+            "v" if command => cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(),
+            key if caret.key(text, key, ks.modifiers.shift, command) => String::new(),
+            _ if command => return true,
+            _ => ks.key_char.clone().unwrap_or_default(),
+        };
+        let typed: String = typed.chars()
+            .filter(|c| !c.is_control() && (field == OfflineField::Password || c.is_ascii_alphanumeric() || *c == '_'))
+            .collect();
+        if !typed.is_empty() { caret.insert(text, &typed, limit); }
+        self.offline_caret = caret;
         self.offline_error = None;
         true
     }
