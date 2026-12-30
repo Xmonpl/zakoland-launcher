@@ -90,7 +90,10 @@ struct StoredOffline {
 }
 
 fn offline_load() -> Option<MinecraftProfile> {
-    let text = secret_get(OFFLINE_KEYRING_SERVICE, OFFLINE_KEYRING_ACCOUNT, OFFLINE_FALLBACK_FILE)?;
+    let text = secret_get(OFFLINE_KEYRING_SERVICE, OFFLINE_KEYRING_ACCOUNT, OFFLINE_FALLBACK_FILE);
+    // Starsze wersje zapisywały hasło w pliku, gdy magazyn systemowy nie działał.
+    crate::secrets::discard_file(OFFLINE_FALLBACK_FILE);
+    let text = text?;
     let s: StoredOffline = serde_json::from_str(&text).ok()?;
     validate_offline_login(&s.name, &s.password).ok()?;
     let mut profile = offline_profile(&s.name, &s.password, s.register);
@@ -102,7 +105,8 @@ fn offline_save(profile: &MinecraftProfile) {
     if let Some(c) = &profile.offline {
         let text = serde_json::to_string(&StoredOffline { name: profile.name.clone(), password: c.password.clone(), register: c.register, panel_code: c.panel_code.clone() })
             .unwrap_or_default();
-        secret_set(OFFLINE_KEYRING_SERVICE, OFFLINE_KEYRING_ACCOUNT, OFFLINE_FALLBACK_FILE, &text);
+        // Hasło nigdy nie trafia do zwykłego pliku: bez magazynu systemowego zostaje w pamięci do zamknięcia launchera.
+        crate::secrets::set_store_only(OFFLINE_KEYRING_SERVICE, OFFLINE_KEYRING_ACCOUNT, OFFLINE_FALLBACK_FILE, &text);
     }
 }
 

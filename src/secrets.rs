@@ -187,6 +187,21 @@ pub fn set(service: &str, account: &str, fallback_name: &str, secret: &str) {
     let _ = write_private(&file, encode(secret).as_bytes());
 }
 
+/// Like `set`, but never writes the secret to a plain file: `false` means it was not saved at all.
+pub fn set_store_only(service: &str, account: &str, fallback_name: &str, secret: &str) -> bool {
+    let saved = store::set(service, account, &encode(secret));
+    if !saved {
+        store::delete(service, account);
+    }
+    discard_file(fallback_name);
+    saved
+}
+
+/// Removes the plain-file copy left by older versions.
+pub fn discard_file(fallback_name: &str) {
+    let _ = std::fs::remove_file(fallback_path(fallback_name));
+}
+
 pub fn delete(service: &str, account: &str, fallback_name: &str) {
     store::delete(service, account);
     let _ = std::fs::remove_file(fallback_path(fallback_name));

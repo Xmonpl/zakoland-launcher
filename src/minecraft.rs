@@ -756,19 +756,21 @@ pub fn launch_game(
         command.env("ZAKOLAND_PORTRAIT_ID", id);
     }
     let mut secrets = vec![profile.access_token.clone(), auth_token.clone()];
+    command.env_remove("ZAKOLAND_OFFLINE_AUTH").env_remove("ZAKOLAND_OFFLINE_STDIN");
+    let mut offline_auth = None;
     if let Some(offline) = &profile.offline {
         // Mod zakoland-admin odpowiada tym proxy Zakoland przy logowaniu (kanał zakoland:auth), tylko temu serwerowi.
         let auth = serde_json::json!({
             "mode": if offline.register { "register" } else { "login" },
             "password": offline.password,
         });
-        command.env("ZAKOLAND_OFFLINE_AUTH", auth.to_string());
+        // Przez stdin: zmienne środowiskowe widzą inne procesy gracza i dziedziczą procesy uruchamiane przez grę.
+        command.env("ZAKOLAND_OFFLINE_STDIN", "1").stdin(Stdio::piped());
+        offline_auth = Some(format!("{auth}\n"));
         command.env("ZAKOLAND_OFFLINE_SERVER", &manifest.server);
         secrets.push(offline.password.clone());
-    } else {
-        command.env_remove("ZAKOLAND_OFFLINE_AUTH");
     }
-    let child = command
+    let mut child = command
         .args(&final_args)
         .env("ZAKOLAND_LAUNCHER_TOKEN", &auth_token)
         // Mody odpowiadają na pytania o token i hasło tylko temu serwerowi (obcy serwer ich nie zbierze).
@@ -778,6 +780,12 @@ pub fn launch_game(
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file))
         .spawn()?;
+    if let (Some(auth), Some(mut stdin)) = (offline_auth, child.stdin.take()) {
+        if let Err(e) = std::io::Write::write_all(&mut stdin, auth.as_bytes()) {
+            let _ = child.kill();
+            return Err(e.into());
+        }
+    }
 
     Ok(RunningGame {
         child,
